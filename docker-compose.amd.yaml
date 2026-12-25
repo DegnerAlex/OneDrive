@@ -1,0 +1,27 @@
+# Copyright 2026 Alex Degner (alex@ergofox.me)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+# AMD host override: the base file already maps /dev/dri (Vulkan via RADV,
+# OpenCL via Mesa), so plain `docker compose up` works out of the box.
+# This file adds compute support (ROCm / OpenCL via comgr) for workloads
+# that need it. Apply together with the base file:
+#   docker compose -f docker-compose.yaml -f docker-compose.amd.yaml up
+# If your GPU is unsupported by the installed ROCm version, uncomment
+# HSA_OVERRIDE_GFX_VERSION below (e.g. gfx1031/gfx1032 -> 10.3.0).
+services:
+  application:
+    devices:
+      - /dev/kfd:/dev/kfd
+    group_add:
+      - render
+    # environment:
+    #   - HSA_OVERRIDE_GFX_VERSION=10.3.0
