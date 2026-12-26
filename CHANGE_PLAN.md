@@ -5,7 +5,7 @@ decisions: **D and E ignored** (excluded-children folder-cascade semantics
 stays as is), **F applied now** with the backup format kept as
 `<name>.<host>.<ts>.<ext>` (no new marker).
 
-## A. Download-time local revalidation — PROPOSED
+## A. Download-time local revalidation — APPLIED
 Decision "download over" is made in analyze; the executor overwrites
 without re-checking. A user edit (or a newly created file) between
 decision and execution is silently replaced by the remote version —
@@ -16,7 +16,7 @@ download payload; `run_download_batch` stats the target first: absent
 or changed since the decision → drop the task (next pass re-decides),
 never overwrite blind. One stat per download.
 
-## B. Presence-wins for identical resurrected copies — PROPOSED
+## B. Presence-wins for identical resurrected copies — APPLIED
 Tombstone + a local copy whose hash equals the baseline currently
 deletes BOTH copies. But identical presence can mean "the user undid
 the deletion" (trash restore keeps mtime) — deleting again is an
@@ -29,7 +29,7 @@ undo looks like "the file came back" — acceptable vs destroying a
 restored copy. With A, the engine-race source of identical copies
 mostly disappears.
 
-## C. Top-level shared files are download-only — PROPOSED
+## C. Top-level shared files — APPLIED (upload path added)
 `analyze_local_tree` runs per folder entry only; local edits/new files
 directly in the shared root are never uploaded (deletions DO propagate
 — asymmetric). Options: (a) upload via `remoteItem.parentReference`

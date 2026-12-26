@@ -46,6 +46,16 @@ pub(crate) fn decide_remote_action(
     }
 }
 
+/// The local copy state a download decision was based on: either the
+/// file must be ABSENT, or it must still have the recorded (size,
+/// mtime). The executor re-checks this before overwriting (req.
+/// safety-A) so a user edit made in between is never replaced blind.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LocalExpect {
+    Absent,
+    Present { size: i64, mtime_ms: i64 },
+}
+
 pub(crate) fn download_payload(
     view: &str,
     drive_ref: &DriveRef,
@@ -55,7 +65,15 @@ pub(crate) fn download_payload(
     target: &Path,
     conflict: bool,
     force: bool,
+    local_expect: Option<LocalExpect>,
 ) -> Value {
+    let expected_local = match local_expect {
+        Some(LocalExpect::Absent) => json!({ "absent": true }),
+        Some(LocalExpect::Present { size, mtime_ms }) => {
+            json!({ "size": size, "mtime_ms": mtime_ms })
+        }
+        None => Value::Null, // no check (conflict tasks are safe by construction)
+    };
     json!({
         "url": drive_ref.content_url(item_id),
         "target": target.to_string_lossy(),
@@ -68,6 +86,7 @@ pub(crate) fn download_payload(
         "remote_hash": remote_hash(meta),
         "conflict": conflict,
         "force": force,
+        "expected_local": expected_local,
         "view": view,
     })
 }
@@ -118,6 +137,19 @@ pub(crate) async fn process_remote_file<R: tauri::Runtime>(
                     format!("{view}: server copy changed — re-downloading {rel_path}"),
                 );
             }
+            // The decision-time local state: a plain overwrite must
+            // still find the copy it was decided against (req.
+            // safety-A); conflict tasks are safe by construction.
+            let local_expect = if conflict {
+                None
+            } else if let LocalFileState::Matches = local {
+                row.as_ref().map(|r| LocalExpect::Present {
+                    size: r.size,
+                    mtime_ms: r.local_mtime_ms,
+                })
+            } else {
+                Some(LocalExpect::Absent)
+            };
             pool_put(
                 ctx.conn,
                 &SyncTask::new(
@@ -125,6 +157,7 @@ pub(crate) async fn process_remote_file<R: tauri::Runtime>(
                     TaskKind::DownloadFile,
                     download_payload(
                         view, drive_ref, meta, &item_id, rel_path, target, conflict, force,
+                        local_expect,
                     ),
                     if row.is_some() {
                         "remote-changed"
@@ -145,7 +178,7 @@ pub(crate) async fn process_remote_file<R: tauri::Runtime>(
                     item_id.clone(),
                     TaskKind::DownloadFile,
                     download_payload(
-                        view, drive_ref, meta, &item_id, rel_path, target, true, true,
+                        view, drive_ref, meta, &item_id, rel_path, target, true, true, None,
                     ),
                     "conflict-remote-changed-local-modified",
                 ),
@@ -631,7 +664,7 @@ pub(crate) async fn analyze_view<R: tauri::Runtime>(
                     // upload analysis.
                     if changed {
                         let mut payload = download_payload(
-                            view, &drive_ref, &item, &item_id, &name, &target, true, true,
+                            view, &drive_ref, &item, &item_id, &name, &target, true, true, None,
                         );
                         payload["size"] = json!(size);
                         pool_put(
@@ -652,8 +685,23 @@ pub(crate) async fn analyze_view<R: tauri::Runtime>(
                         json!({ "file": name, "reason": "local file missing — remote version restored" }),
                     );
                 }
+                // Restore (row known, copy missing) or first download —
+                // the decision assumes the copy is ABSENT (req.
+                // safety-A).
                 let mut payload = download_payload(
-                    view, &drive_ref, &item, &item_id, &name, &target, false, unmodified,
+                    view,
+                    &drive_ref,
+                    &item,
+                    &item_id,
+                    &name,
+                    &target,
+                    false,
+                    unmodified,
+                    if row.is_some() {
+                        Some(LocalExpect::Absent)
+                    } else {
+                        None
+                    },
                 );
                 payload["size"] = json!(size);
                 pool_put(
@@ -950,6 +998,235 @@ pub(crate) async fn record_shared_folder_row<R: tauri::Runtime>(
 ///   `UploadFile` (local changed) and refresh the row's local state;
 /// - hash equals the synced version (mtime just touched) → only refresh
 ///   the row, no task.
+/// The sync decision for ONE local file (shared by the recursive tree
+/// walk and the shared-root scan, req. safety-C). Enqueues uploads for
+/// new/changed content; skips in-flight temporaries, engine backups and
+/// excluded items; adopts legacy rows when the server already holds the
+/// same content.
+pub(crate) async fn analyze_local_file<R: tauri::Runtime>(
+    ctx: &SyncContext<'_, R>,
+    drive_ref: &DriveRef,
+    root_item_id: &str,
+    view: &str,
+    child_rel: &str,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) {
+    let excluded = ctx.excluded_ids();
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // Local-only modified-copy backups are never uploaded.
+    if is_modified_copy(&name) {
+        return;
+    }
+    // In-flight download temporaries (req. safety-3) are never
+    // uploaded — they are not user content.
+    if name.ends_with(".part") {
+        return;
+    }
+    let Some(row) = manifest_by_local_path(ctx.conn, path) else {
+        // New local file (never synced) — upload it.
+        if pool_get(ctx.conn, &format!("path:{}", path.to_string_lossy())).is_some() {
+            return; // already queued in a previous pass
+        }
+        enqueue_upload(
+            ctx,
+            drive_ref,
+            root_item_id,
+            view,
+            child_rel,
+            path,
+            meta,
+            None,
+        );
+        return;
+    };
+    if excluded.contains(&row.item_id) {
+        return; // unchecked — the remote analysis deletes it
+    }
+    // Cheap check: size + mtime unchanged AND the row is in a
+    // VERIFIED-synced state (prev_hash == local_hash) → skip
+    // entirely. A row without a confirmed baseline (legacy row,
+    // or an upload that never completed) must NOT be skipped:
+    // analyze records the observed size/mtime/hash before the
+    // upload runs, so a lost upload task would otherwise leave
+    // the change orphaned forever — the file would look
+    // "unchanged" while its content never reached the server.
+    let baseline_verified = row.is_verified_synced();
+    if row.size == meta.len() as i64
+        && row.local_mtime_ms >= 0
+        && Some(row.local_mtime_ms) == mtime_ms_of(meta)
+        && baseline_verified
+    {
+        return;
+    }
+    // Hash the content to classify the change.
+    let hash = match crate::hash::local_hash(path) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let prev = row.prev_hash.as_deref();
+    let remote_known = row.remote_hash.as_deref();
+    let unchanged =
+        prev == Some(hash.as_str()) || (prev.is_none() && remote_known == Some(hash.as_str()));
+    if unchanged {
+        if prev.is_none() {
+            // Baseline self-heal: adopt the hash as the synced
+            // version so the next pass can cheap-skip (covers the
+            // refresh AND the row's size/mtime in one write).
+            let mut healed = row.clone();
+            healed.prev_hash = Some(hash.clone());
+            healed.local_hash = Some(hash.clone());
+            healed.size = meta.len() as i64;
+            healed.local_mtime_ms = mtime_ms_of(meta).unwrap_or(0);
+            manifest_upsert_file(ctx.conn, &healed);
+        } else {
+            // Content is the synced version — only the mtime moved.
+            manifest_update_local_meta(
+                ctx.conn,
+                &row.item_key,
+                meta.len() as i64,
+                mtime_ms_of(meta).unwrap_or(0),
+                Some(&hash),
+            );
+        }
+        return;
+    }
+    if pool_get(ctx.conn, &row.item_key).is_some() {
+        // A task (e.g. a conflict download) is already queued for
+        // this file — never replace it with a redundant upload.
+        manifest_update_local_meta(
+            ctx.conn,
+            &row.item_key,
+            meta.len() as i64,
+            mtime_ms_of(meta).unwrap_or(0),
+            Some(&hash),
+        );
+        return;
+    }
+    // No verified baseline AND no known remote hash: a legacy row
+    // (written by the pre-hashing engine) or an upload that never
+    // completed. Before pushing the content up, ask the server
+    // whether it already HAS this exact content — if so, adopt it
+    // as the baseline instead of re-uploading (matters for
+    // 100 MB+ files the old engine synced fine).
+    if row.prev_hash.is_none() && row.remote_hash.is_none() {
+        match graph_request_item(&drive_ref.item_url(&row.item_id), ctx.token).await {
+            Ok(item_meta) => {
+                let mut patched = row.clone();
+                patched.size = meta.len() as i64;
+                patched.local_mtime_ms = mtime_ms_of(meta).unwrap_or(0);
+                patched.local_hash = Some(hash.clone());
+                patched.remote_hash = remote_hash(&item_meta).map(str::to_string);
+                if patched.remote_hash.as_deref() == Some(hash.as_str()) {
+                    // Server content == local content → verified
+                    // baseline, no transfer needed.
+                    patched.prev_hash = Some(hash.clone());
+                    manifest_upsert_file(ctx.conn, &patched);
+                    return;
+                }
+                manifest_upsert_file(ctx.conn, &patched);
+                enqueue_upload(
+                    ctx,
+                    drive_ref,
+                    root_item_id,
+                    view,
+                    child_rel,
+                    path,
+                    meta,
+                    Some(&patched),
+                );
+                return;
+            }
+            Err(_) => {} // meta fetch failed → fall through to the upload
+        }
+    }
+    manifest_update_local_meta(
+        ctx.conn,
+        &row.item_key,
+        meta.len() as i64,
+        mtime_ms_of(meta).unwrap_or(0),
+        Some(&hash),
+    );
+    enqueue_upload(
+        ctx,
+        drive_ref,
+        root_item_id,
+        view,
+        child_rel,
+        path,
+        meta,
+        Some(&row),
+    );
+}
+
+/// Top-level files of the shared root (req. safety-C): local edits of
+/// ALREADY-SYNCED files are uploaded in place — the row carries the
+/// remote item id, no folder resolution is needed. Brand-new files at
+/// that level have no remote destination (the root merges many shared
+/// sources) and stay local, with a notice.
+pub(crate) async fn analyze_shared_root_files<R: tauri::Runtime>(
+    ctx: &mut SyncContext<'_, R>,
+    dir: &Path,
+) -> Result<(), String> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    let mut collected: Vec<(PathBuf, String, std::fs::Metadata)> = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("readdir failed: {e}"))?
+    {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue; // folders are covered by the per-entry walks
+        }
+        collected.push((
+            entry.path(),
+            entry.file_name().to_string_lossy().to_string(),
+            meta,
+        ));
+    }
+    ctx.pass_progress.begin_scan(collected.len() as u64);
+    for (path, name, meta) in &collected {
+        if ctx.cancelled() {
+            ctx.pass_progress.end_scan();
+            return Err(CANCELLED.to_string());
+        }
+        ctx.pass_progress.scan_finish_one();
+        ctx.pass_progress.emit_throttled(&ctx.app);
+        let Some(row) = manifest_by_local_path(ctx.conn, path) else {
+            let _ = ctx.app.emit(
+                "sync-progress",
+                format!("shared-with-me: {name} is not synced — left as a local-only file"),
+            );
+            continue;
+        };
+        let Some(drive_ref) = DriveRef::from_tag(&row.drive_ref) else {
+            continue;
+        };
+        analyze_local_file(
+            ctx,
+            &drive_ref,
+            "", // unused: the row carries the remote item id
+            &row.view,
+            &row.rel_path,
+            path,
+            meta,
+        )
+        .await;
+    }
+    ctx.pass_progress.emit(&ctx.app, "analyze", None);
+    ctx.pass_progress.end_scan();
+    Ok(())
+}
+
 pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
     ctx: &mut SyncContext<'_, R>,
     drive_ref: &DriveRef,
@@ -959,7 +1236,6 @@ pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
     view: &str,
 ) -> Result<(), String> {
     info!("analyze local: scanning {rel_prefix:?} under {local_root:?}");
-    let excluded = ctx.excluded_ids();
 
     // Phase 1 — COLLECT: stat-only walk of the local tree. The total is
     // the real file count → the scan percent is honest, 100 % = every
@@ -1005,154 +1281,8 @@ pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
         }
         ctx.pass_progress.scan_finish_one();
         ctx.pass_progress.emit_throttled(&ctx.app);
-        let name = path
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
         emit_scanning(ctx, child_rel, &mut last_scan_emit);
-        // Local-only modified-copy backups are never uploaded.
-        if is_modified_copy(&name) {
-            continue;
-        }
-        // In-flight download temporaries (req. safety-3) are never
-        // uploaded — they are not user content.
-        if name.ends_with(".part") {
-            continue;
-        }
-        let Some(row) = manifest_by_local_path(ctx.conn, path) else {
-            // New local file (never synced) — upload it.
-            if pool_get(ctx.conn, &format!("path:{}", path.to_string_lossy())).is_some() {
-                continue; // already queued in a previous pass
-            }
-            enqueue_upload(
-                ctx,
-                drive_ref,
-                root_item_id,
-                view,
-                &child_rel,
-                &path,
-                &meta,
-                None,
-            );
-            continue;
-        };
-        if excluded.contains(&row.item_id) {
-            continue; // unchecked — the remote analysis deletes it
-        }
-        // Cheap check: size + mtime unchanged AND the row is in a
-        // VERIFIED-synced state (prev_hash == local_hash) → skip
-        // entirely. A row without a confirmed baseline (legacy row,
-        // or an upload that never completed) must NOT be skipped:
-        // analyze records the observed size/mtime/hash before the
-        // upload runs, so a lost upload task would otherwise leave
-        // the change orphaned forever — the file would look
-        // "unchanged" while its content never reached the server.
-        let baseline_verified = row.is_verified_synced();
-        if row.size == meta.len() as i64
-            && row.local_mtime_ms >= 0
-            && Some(row.local_mtime_ms) == mtime_ms_of(&meta)
-            && baseline_verified
-        {
-            continue;
-        }
-        // Hash the content to classify the change.
-        let hash = match crate::hash::local_hash(&path) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-        let prev = row.prev_hash.as_deref();
-        let remote_known = row.remote_hash.as_deref();
-        let unchanged =
-            prev == Some(hash.as_str()) || (prev.is_none() && remote_known == Some(hash.as_str()));
-        if unchanged {
-            if prev.is_none() {
-                // Baseline self-heal: adopt the hash as the synced
-                // version so the next pass can cheap-skip (covers the
-                // refresh AND the row's size/mtime in one write).
-                let mut healed = row.clone();
-                healed.prev_hash = Some(hash.clone());
-                healed.local_hash = Some(hash.clone());
-                healed.size = meta.len() as i64;
-                healed.local_mtime_ms = mtime_ms_of(&meta).unwrap_or(0);
-                manifest_upsert_file(ctx.conn, &healed);
-            } else {
-                // Content is the synced version — only the mtime moved.
-                manifest_update_local_meta(
-                    ctx.conn,
-                    &row.item_key,
-                    meta.len() as i64,
-                    mtime_ms_of(&meta).unwrap_or(0),
-                    Some(&hash),
-                );
-            }
-            continue;
-        }
-        if pool_get(ctx.conn, &row.item_key).is_some() {
-            // A task (e.g. a conflict download) is already queued for
-            // this file — never replace it with a redundant upload.
-            manifest_update_local_meta(
-                ctx.conn,
-                &row.item_key,
-                meta.len() as i64,
-                mtime_ms_of(&meta).unwrap_or(0),
-                Some(&hash),
-            );
-            continue;
-        }
-        // No verified baseline AND no known remote hash: a legacy row
-        // (written by the pre-hashing engine) or an upload that never
-        // completed. Before pushing the content up, ask the server
-        // whether it already HAS this exact content — if so, adopt it
-        // as the baseline instead of re-uploading (matters for
-        // 100 MB+ files the old engine synced fine).
-        if row.prev_hash.is_none() && row.remote_hash.is_none() {
-            match graph_request_item(&drive_ref.item_url(&row.item_id), ctx.token).await {
-                Ok(item_meta) => {
-                    let mut patched = row.clone();
-                    patched.size = meta.len() as i64;
-                    patched.local_mtime_ms = mtime_ms_of(&meta).unwrap_or(0);
-                    patched.local_hash = Some(hash.clone());
-                    patched.remote_hash = remote_hash(&item_meta).map(str::to_string);
-                    if patched.remote_hash.as_deref() == Some(hash.as_str()) {
-                        // Server content == local content → verified
-                        // baseline, no transfer needed.
-                        patched.prev_hash = Some(hash.clone());
-                        manifest_upsert_file(ctx.conn, &patched);
-                        continue;
-                    }
-                    manifest_upsert_file(ctx.conn, &patched);
-                    enqueue_upload(
-                        ctx,
-                        drive_ref,
-                        root_item_id,
-                        view,
-                        &child_rel,
-                        &path,
-                        &meta,
-                        Some(&patched),
-                    );
-                    continue;
-                }
-                Err(_) => {} // meta fetch failed → fall through to the upload
-            }
-        }
-        manifest_update_local_meta(
-            ctx.conn,
-            &row.item_key,
-            meta.len() as i64,
-            mtime_ms_of(&meta).unwrap_or(0),
-            Some(&hash),
-        );
-        enqueue_upload(
-            ctx,
-            drive_ref,
-            root_item_id,
-            view,
-            child_rel,
-            path,
-            &meta,
-            Some(&row),
-        );
+        analyze_local_file(ctx, drive_ref, root_item_id, view, child_rel, path, meta).await;
     }
     // Scan complete: 100 % of the collected files processed.
     ctx.pass_progress.emit(&ctx.app, "analyze", None);

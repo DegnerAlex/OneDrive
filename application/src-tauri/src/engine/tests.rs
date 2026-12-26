@@ -1012,16 +1012,20 @@ async fn tombstone_resurrected_content_is_uploaded_not_deleted() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// S1 (old behavior preserved): a baseline-equal "resurrected" copy —
-/// the deletion intent stands: server delete + local cleanup.
+/// B (presence-wins): a baseline-equal copy reappearing at a
+/// tombstone path — most likely the user UNDID the deletion (trash
+/// restore) — is kept everywhere: the tombstone is drained without a
+/// server deletion, the copy and its row stay.
 #[tokio::test]
-async fn tombstone_identical_resurrected_copy_is_cleaned() {
+async fn tombstone_identical_copy_is_kept_presence_wins() {
     let app = tauri::test::mock_app();
     let server = MockServer::start().await;
     let old_hash = crate::hash::quickxor_b64(b"server original");
+    // DELETE must never be reached: mount it failing so any call would
+    // re-queue the tombstone and fail the emptiness assertion below.
     Mock::given(method("DELETE"))
         .and(path("/me/drive/items/f1"))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
 
@@ -1033,7 +1037,7 @@ async fn tombstone_identical_resurrected_copy_is_cleaned() {
     // The local copy is the same content that was last synced.
     let target = dir.join("note.txt");
     std::fs::write(&target, b"server original").unwrap();
-    let mut row = ManifestRow {
+    let row = ManifestRow {
         item_key: "f1".into(),
         view: "my-files".into(),
         rel_path: "note.txt".into(),
@@ -1049,8 +1053,6 @@ async fn tombstone_identical_resurrected_copy_is_cleaned() {
         prev_hash: Some(old_hash.clone()),
         remote_hash: Some(old_hash.clone()),
     };
-    // The file's mtime differs from the recorded one? No — same file.
-    row.local_mtime_ms = mtime_ms_of(&std::fs::metadata(&target).unwrap()).unwrap();
     manifest_upsert_file(&conn, &row);
     env.tombstones
         .lock()
@@ -1060,11 +1062,19 @@ async fn tombstone_identical_resurrected_copy_is_cleaned() {
     let mut ctx = ctx_of(app.handle(), &mut env).await;
     process_tombstones(&mut ctx).await.unwrap();
 
-    assert!(
-        !target.exists(),
-        "the identical copy was part of the deletion intent"
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"server original",
+        "the restored copy must survive"
     );
-    assert!(manifest_by_item_key(&conn, "f1").is_none());
+    assert!(
+        manifest_by_item_key(&conn, "f1").is_some(),
+        "the row must stay — the item is still synced"
+    );
+    assert!(
+        env.tombstones.lock().unwrap().is_empty(),
+        "the tombstone was drained without executing the deletion"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1351,4 +1361,173 @@ fn modified_copy_names_require_this_host() {
     assert!(!is_modified_copy(&format!("report.{ts}")));
     assert!(!is_modified_copy("plain.txt"));
     assert!(!is_modified_copy(&format!("plain.{host}.txt")));
+}
+
+/// A: a plain-overwrite download whose local copy changed since the
+/// decision (a user edit between analyze and execute) is DROPPED — the
+/// user content survives, the task re-decides next pass.
+#[tokio::test]
+async fn download_dropped_when_local_changed_since_decision() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    // DELETE guards prove no destructive path ran.
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("reval-edit");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The decision was made while the copy matched the baseline...
+    let target = dir.join("doc.txt");
+    std::fs::write(&target, b"baseline content!").unwrap();
+    let baseline_hash = crate::hash::quickxor_b64(b"baseline content!");
+    let mut row = synced_file_row("my-files", "f1", "doc.txt", &target);
+    row.local_hash = Some(baseline_hash.clone());
+    row.prev_hash = Some(baseline_hash.clone());
+    row.remote_hash = Some(baseline_hash.clone());
+    manifest_upsert_file(&conn, &row);
+
+    // ...but the user edited the file before execution.
+    std::fs::write(&target, b"user edit meanwhile").unwrap();
+    let task = SyncTask::new(
+        "f1".to_string(),
+        TaskKind::DownloadFile,
+        json!({
+            "url": format!("{}/me/drive/items/f1/content", server.uri()),
+            "target": target.to_string_lossy(),
+            "size": 17,
+            "label": "doc.txt",
+            "item_id": "f1",
+            "drive_tag": "me",
+            "remote_hash": crate::hash::quickxor_b64(b"fresh remote!!"),
+            "conflict": false,
+            "force": true,
+            "expected_local": {
+                "size": 17,
+                "mtime_ms": row.local_mtime_ms
+            },
+            "view": "my-files"
+        }),
+        "remote-changed",
+    );
+    pool_put(&conn, &task);
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    execute_task_pool(&mut ctx).await.unwrap();
+
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"user edit meanwhile",
+        "the fresh user edit must NOT be replaced by the remote version"
+    );
+    assert_eq!(
+        pool_count(&conn), 0,
+        "the dropped task left the pool (re-decided next pass)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A: a restore download (decision assumed the copy ABSENT) must not
+/// overwrite content the user created at that path in the meantime.
+#[tokio::test]
+async fn download_dropped_when_user_created_file_before_restore() {
+    let _graph_guard = crate::components::graph::set_graph_base_for_test("http://127.0.0.1:1");
+    let app = tauri::test::mock_app();
+    let mut env = test_env("reval-created");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let target = dir.join("restored.txt");
+    std::fs::write(&target, b"user created this").unwrap();
+    let task = SyncTask::new(
+        "f1".to_string(),
+        TaskKind::DownloadFile,
+        json!({
+            "url": "http://127.0.0.1:1/me/drive/items/f1/content",
+            "target": target.to_string_lossy(),
+            "size": 10,
+            "label": "restored.txt",
+            "item_id": "f1",
+            "drive_tag": "me",
+            "conflict": false,
+            "force": true,
+            "expected_local": { "absent": true },
+            "view": "my-files"
+        }),
+        "restore-remote-changed",
+    );
+    pool_put(&conn, &task);
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    execute_task_pool(&mut ctx).await.unwrap();
+
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"user created this",
+        "the user's new content must not be overwritten by the restore"
+    );
+    assert_eq!(pool_count(&conn), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// C: a local edit of an already-synced top-level shared file is
+/// uploaded in place (the row carries the remote item id); a brand-new
+/// unsynced file at that level stays local with a notice.
+#[tokio::test]
+async fn shared_root_file_edit_is_uploaded() {
+    let _graph_guard = crate::components::graph::set_graph_base_for_test("http://127.0.0.1:1");
+    let app = tauri::test::mock_app();
+    let mut env = test_env("shared-root");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // Synced top-level shared file, then edited by the user.
+    let target = dir.join("shared-file.txt");
+    std::fs::write(&target, b"edited locally!").unwrap();
+    let baseline_hash = crate::hash::quickxor_b64(b"synced content");
+    manifest_upsert_file(
+        &conn,
+        &ManifestRow {
+            item_key: "shared:file.txt".into(),
+            view: "shared-with-me".into(),
+            rel_path: "shared-file.txt".into(),
+            item_id: "remote-file-1".into(),
+            drive_ref: "drives:d-1".into(),
+            kind: "file".into(),
+            etag: Some("e1".into()),
+            ctag: Some("c-e1".into()),
+            size: 14,
+            local_mtime_ms: 0,
+            local_path: target.to_string_lossy().to_string(),
+            local_hash: Some(baseline_hash.clone()),
+            prev_hash: Some(baseline_hash.clone()),
+            remote_hash: Some(baseline_hash.clone()),
+        },
+    );
+    // An unsynced new file stays local.
+    let stray = dir.join("stray.txt");
+    std::fs::write(&stray, b"local only").unwrap();
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    analyze_shared_root_files(&mut ctx, &dir).await.unwrap();
+
+    let tasks = pool_all(&conn);
+    assert_eq!(tasks.len(), 1, "exactly the synced file's upload: {tasks:?}");
+    let task = &tasks[0];
+    assert_eq!(task.kind, TaskKind::UploadFile);
+    assert_eq!(task.file_key, "shared:file.txt");
+    assert_eq!(task.payload["item_id"], "remote-file-1");
+    assert_eq!(task.payload["drive_tag"], "drives:d-1");
+    assert!(
+        std::fs::read(&stray).unwrap() == b"local only"
+            && manifest_by_local_path(&conn, &stray).is_none()
+            && !tasks.iter().any(|t| t.file_key.contains("stray")),
+        "unsynced top-level files are not uploaded"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

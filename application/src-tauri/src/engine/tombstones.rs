@@ -27,6 +27,9 @@ pub(crate) fn enqueue_restore<R: tauri::Runtime>(
         "remote_hash": meta.and_then(remote_hash),
         "conflict": false,
         "force": true,
+        // The restore decision assumed the copy is ABSENT — the
+        // executor re-checks before overwriting (req. safety-A).
+        "expected_local": json!({ "absent": true }),
         "view": view,
     });
     if let Some(m) = meta {
@@ -91,24 +94,27 @@ pub(crate) async fn process_tombstones<R: tauri::Runtime>(
             }
             match crate::hash::local_hash(Path::new(&path)) {
                 Ok(hash) => {
+                    // Presence-wins (req. safety-B): a deletion only
+                    // executes when the path is genuinely ABSENT. Content
+                    // present at the tombstone path — identical to the
+                    // baseline (a user undo / trash restore) or different
+                    // (new user content) — is KEPT: the copy and the row
+                    // stay, and the upload analysis reconciles it. An
+                    // identical deletion-undo must never be destroyed.
                     let baseline = row
                         .prev_hash
                         .as_deref()
                         .or(row.local_hash.as_deref());
-                    let is_old_copy = baseline == Some(hash.as_str());
-                    if !is_old_copy {
-                        // NEW user content under the old name: treat as a
-                        // local edit — keep the copy, keep the row, let
-                        // analyze upload it (S2 protects the server).
-                        info!(
-                            "tombstone: {} holds new content — uploading instead of deleting",
-                            row.rel_path
-                        );
-                        continue;
-                    }
-                    // Baseline-equal copy (restored / engine race) — the
-                    // deletion intent stands; fall through to the normal
-                    // resolve path.
+                    let kind = if baseline == Some(hash.as_str()) {
+                        "identical (restored?)"
+                    } else {
+                        "new"
+                    };
+                    info!(
+                        "tombstone: {} is back ({kind}) — keeping the copy, no server deletion",
+                        row.rel_path
+                    );
+                    continue;
                 }
                 Err(_) => {
                     // Unreadable right now (being written?) — retry next pass.

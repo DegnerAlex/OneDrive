@@ -22,6 +22,10 @@ pub(crate) struct DownloadJob {
     remote_hash: Option<String>,
     /// Back the local copy up (conflict flow) before overwriting.
     conflict: bool,
+    /// The decision-time local state (req. safety-A): None = no check
+    /// (conflict tasks are safe by construction — the backup happens at
+    /// execution).
+    expected_local: Option<LocalExpect>,
     view: String,
 }
 
@@ -41,9 +45,25 @@ impl DownloadJob {
             ctag: p["ctag"].as_str().map(str::to_string),
             remote_hash: p["remote_hash"].as_str().map(str::to_string),
             conflict: p["conflict"].as_bool().unwrap_or(false),
+            expected_local: expected_local_from(p),
             view: p["view"].as_str().unwrap_or("").to_string(),
         }
     }
+}
+
+/// Parse the decision-time local expectation out of a download payload.
+fn expected_local_from(payload: &Value) -> Option<LocalExpect> {
+    let v = payload.get("expected_local")?;
+    if v.is_null() {
+        return None;
+    }
+    if v["absent"].as_bool() == Some(true) {
+        return Some(LocalExpect::Absent);
+    }
+    Some(LocalExpect::Present {
+        size: v["size"].as_i64()?,
+        mtime_ms: v["mtime_ms"].as_i64()?,
+    })
 }
 
 /// Build the DownloadFile task payload for one remote file meta.
@@ -599,6 +619,33 @@ pub(crate) async fn execute_task_pool<R: tauri::Runtime>(
                             ctx.pass_progress.finish_one();
                             continue;
                         }
+                    }
+                }
+            }
+            // Download-time local revalidation (req. safety-A): the
+            // decision was made during analyze — the local copy may have
+            // changed since (a user edit, or a new file where the copy
+            // was expected absent). Never overwrite blind: drop the task
+            // and let the next pass re-decide with fresh facts.
+            if !job.conflict {
+                if let Some(expect) = &job.expected_local {
+                    let stat = tokio::fs::metadata(&job.target).await.ok();
+                    let stale = match (expect, stat.as_ref()) {
+                        (LocalExpect::Absent, Some(_)) => true,
+                        (LocalExpect::Present { .. }, None) => true,
+                        (LocalExpect::Present { size, mtime_ms }, Some(m)) => {
+                            m.len() as i64 != *size || mtime_ms_of(m) != Some(*mtime_ms)
+                        }
+                        (LocalExpect::Absent, None) => false, // absent as decided — proceed
+                    };
+                    if stale {
+                        info!(
+                            "download revalidation: {} changed since the decision — re-deciding next pass",
+                            job.label
+                        );
+                        pool_remove(ctx.conn, &task.file_key);
+                        ctx.pass_progress.finish_one();
+                        continue;
                     }
                 }
             }

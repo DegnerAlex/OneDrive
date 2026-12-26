@@ -451,6 +451,9 @@ async fn run_pass<R: tauri::Runtime>(
             )
             .await?;
         }
+        // Top-level files of the shared root: synced ones upload local
+        // edits (req. safety-C); unsynced ones get a notice.
+        analyze_shared_root_files(ctx, Path::new(dir.as_str())).await?;
         info!("pass: shared-with-me local analyze done");
     } else {
         let _ = ctx.app.emit(
