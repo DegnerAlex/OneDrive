@@ -1,6 +1,6 @@
 # OneDrive
 
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/b2c0452f-2b37-4577-93df-8ebe9305d637" />
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/e5a0a1d5-b2cc-470b-a5dc-76d876894505" />
 
 
 A **native Linux OneDrive desktop client** built with Tauri 2 + Preact: browse your OneDrive, and keep any folders on your machine continuously in sync with the cloud — in both directions, with a background engine that reacts to changes within seconds.
