@@ -1,8 +1,10 @@
 # OneDrive
 
-A **Microsoft OneDrive desktop client** built with Tauri 2 + Preact, developed entirely inside Docker containers.
+A **native Linux OneDrive desktop client** built with Tauri 2 + Preact: browse your OneDrive, and keep any folders on your machine continuously in sync with the cloud — in both directions, with a background engine that reacts to changes within seconds.
 
-The whole dev loop — the frontend (Vite dev server) and the native part (Rust / `cargo tauri dev`) — runs in Docker containers, so the host needs neither a Rust toolchain nor Node.js: just Docker and Docker Compose. The webview window is forwarded to the host (Wayland / X11), so the app opens as a regular window on your desktop.
+At its core it is a full **two-way sync engine** (Rust, background tokio task) with content-hash verified transfers, a durable SQLite task pool, delta-API change monitoring, conflict-safe backups and deletion mirroring — wrapped in a KDE-Breeze-styled file browser. Authentication uses standard Microsoft OAuth (MSAL), so both personal and work/school accounts work.
+
+The development environment runs entirely in Docker containers (no host Rust/Node toolchain needed); the built app is a regular desktop window (Wayland / X11).
 
 ## Features
 
@@ -39,16 +41,16 @@ The whole dev loop — the frontend (Vite dev server) and the native part (Rust 
 - **Content identity** — OneDrive-for-Business QuickXorHash computed locally with the identical algorithm; every transfer is verified against the server-side hash before it is marked synced.
 - **Verified baseline** — the manifest stores the last verified-synced version (`prev_hash`) plus the observed `local_hash`/`remote_hash`; "changed" decisions compare against the baseline, never against timestamps alone.
 - **Uploads** — via chunked upload sessions (5 MiB chunks); an empty placeholder item is created first (a 409 conflict adopts the existing item), and missing remote subfolders are created automatically along the path.
-- **Remote monitoring** — the Graph **delta API** with a persisted `deltaLink` per root; expired links (HTTP 410) and transient failures fall back to a full walk, and a weekly integrity walk self-heals drift.
+- **Remote monitoring** — the Graph **delta API** with a persisted `deltaLink` per root (the my-files root and every shared folder root); expired links (HTTP 410) and transient failures fall back to a full walk, **throttling defers the root to the next pass instead** (a walk would deepen the throttle), and a weekly integrity walk self-heals drift.
 - **Durable task pool** — a SQLite table holds one task per file (the newest decision replaces the previous one); tasks survive restarts, are revalidated by content hash before execution, and failed ones retry up to 5 times before surfacing an error.
 - **Conflict safety** — locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<date>` instead (host + date exactly once, no stacking on repeats).
 - **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; rows outside the current sync folder are scope leftovers and never touch the server.
 - **Instant reaction** — a recursive filesystem watcher (`notify`) bumps the engine epoch within ~1 s; a clean pass picks changes up in ~2–5 s. Status-bar events show the file being scanned/downloaded/uploaded.
-- **Resilience** — 401 triggers a hot token refresh without an engine restart; throttling honors `Retry-After`, transient network errors retry once in-request; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
+- **Resilience** — 401 triggers a hot token refresh without an engine restart; throttling (429/503) honors `Retry-After` across up to 4 retries within a request, transient network errors retry once in-request; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
 
 ### UI
 
-- **Breeze styling** — KDE Plasma look: flat buttons, Dolphin-style breadcrumbs and places sidebar, thin scrollbars (custom `theme.css`).
+- **Breeze styling** — KDE Plasma look: flat buttons, Dolphin-style breadcrumbs and a compact icon-only places sidebar (43 px rail), thin scrollbars (custom `theme.css`).
 - **Fixed-height layout** — breadcrumbs on top, places panel beside the file list; only the file list scrolls.
 
 ## Quick start
@@ -93,7 +95,7 @@ flowchart TD
     REC --> T["Process tombstones<br/>fs-watcher deletions"]
     T -->|"remote unchanged"| D1["DELETE server copy + drop row"]
     T -->|"remote changed"| D2["Restore content + notify"]
-    T --> RA["Remote analyze<br/>delta API, full-walk fallback"]
+    T --> RA["Remote analyze<br/>delta API; throttled → defer<br/>else full-walk fallback"]
     RA -->|"new / changed remote"| P1["Download task"]
     RA -->|"local and remote changed"| P2["Conflict task"]
     RA -->|"remote removed"| P3["RemoveLocal task"]
@@ -109,7 +111,7 @@ flowchart TD
     P4 --> EX
     BASE --> EX
     HEAL --> EX
-    EX --> DL["Downloads, 4 parallel<br/>≤250 per pass<br/>conflict backups first"]
+    EX --> DL["Downloads, 4 parallel<br/>≤2000 per pass<br/>conflict backups first"]
     DL --> V1{"QuickXorHash match?"}
     V1 -->|"yes"| UP["Uploads, 2 parallel"]
     V1 -->|"no"| RTRY["attempts + 1<br/>never marked synced"]
@@ -165,7 +167,7 @@ stateDiagram-v2
 - Excluded items — and entire excluded subtrees, recognized by recorded path guards — never touch the server; re-checking an item clears the delta links so the next walk re-syncs it.
 - The deletion sweep only acts on rows inside the **current** sync folder: switching folders drops stale rows without touching the server.
 - Stale tasks are revalidated **by content hash** before execution; a killed process never leaves a task that would re-transfer identical data.
-- All Graph requests honor `Retry-After` and retry transient network errors once; throttling and blips self-heal without failing the pass.
+- All Graph requests honor `Retry-After` and retry transient network errors once; throttling is ridden out within a request (up to 4 `Retry-After` waits), and a throttled delta listing defers the root to the next pass instead of escalating to a full walk — throttling and blips self-heal without failing the pass.
 
 ### Reaction time
 
@@ -174,7 +176,7 @@ stateDiagram-v2
 | fs event → engine wake | ≤ 1 s (1 s sleep granularity) |
 | delta analyze + local scan | ~1–3 s (hash cache, stale-while-revalidate shared list) |
 | executor pickup | downloads first, then uploads |
-| full walks (after transitions, weekly) | ~1–2 min — the status bar shows the file being scanned |
+| full walks (after transitions, weekly) | ~1–3 min for large trees — the status bar shows the file being scanned; after the first walk every root keeps a deltaLink, so later passes go incremental |
 
 ### Recovery
 

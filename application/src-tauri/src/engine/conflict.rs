@@ -121,6 +121,22 @@ pub(crate) fn conflict_backup_name(file_name: &str, host: &str, ts: &str) -> Str
     format!("{stem}.{host}.{ts}{ext}")
 }
 
+/// Find an unused sibling path for `base` (a backup file name): on a
+/// collision a `.{n}` counter is inserted before the extension.
+pub(crate) async fn unique_sibling_path(local: &Path, base: &str) -> PathBuf {
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (base.to_string(), String::new()),
+    };
+    let mut candidate = local.with_file_name(base);
+    let mut counter = 1u32;
+    while tokio::fs::metadata(&candidate).await.is_ok() {
+        candidate = local.with_file_name(format!("{stem}.{counter}{ext}"));
+        counter += 1;
+    }
+    candidate
+}
+
 /// Rename a locally modified/kept file to its conflict backup name.
 /// Returns the backup path on success.
 pub(crate) async fn rename_to_conflict_backup(path: &Path) -> Option<PathBuf> {
@@ -138,27 +154,10 @@ pub(crate) async fn rename_to_conflict_backup(path: &Path) -> Option<PathBuf> {
         .unwrap_or_default();
 
     let base = conflict_backup_name(&file_name, &host, &ts);
-    let mut candidate = path.with_file_name(&base);
-    if tokio::fs::metadata(&candidate).await.is_err() {
-        if tokio::fs::rename(path, &candidate).await.is_ok() {
-            return Some(candidate);
-        }
-        return None;
-    }
-    // Collision → `.{n}` before the extension.
-    let (stem, ext) = match base.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (base.clone(), String::new()),
-    };
-    let mut counter = 1u32;
-    loop {
-        candidate = path.with_file_name(format!("{stem}.{counter}{ext}"));
-        if tokio::fs::metadata(&candidate).await.is_err() {
-            if tokio::fs::rename(path, &candidate).await.is_ok() {
-                return Some(candidate);
-            }
-            return None;
-        }
-        counter += 1;
+    let candidate = unique_sibling_path(path, &base).await;
+    if tokio::fs::rename(path, &candidate).await.is_ok() {
+        Some(candidate)
+    } else {
+        None
     }
 }

@@ -1011,8 +1011,8 @@ pub(crate) async fn analyze_local_file<R: tauri::Runtime>(
     child_rel: &str,
     path: &Path,
     meta: &std::fs::Metadata,
+    excluded: &[String],
 ) {
-    let excluded = ctx.excluded_ids();
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
@@ -1194,6 +1194,7 @@ pub(crate) async fn analyze_shared_root_files<R: tauri::Runtime>(
         ));
     }
     ctx.pass_progress.begin_scan(collected.len() as u64);
+    let excluded = ctx.excluded_ids();
     for (path, name, meta) in &collected {
         if ctx.cancelled() {
             ctx.pass_progress.end_scan();
@@ -1219,6 +1220,7 @@ pub(crate) async fn analyze_shared_root_files<R: tauri::Runtime>(
             &row.rel_path,
             path,
             meta,
+            &excluded,
         )
         .await;
     }
@@ -1236,6 +1238,9 @@ pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
     view: &str,
 ) -> Result<(), String> {
     info!("analyze local: scanning {rel_prefix:?} under {local_root:?}");
+    // One fetch for the whole tree (the per-file helper takes a slice —
+    // ctx.excluded_ids() clones the list on every call).
+    let excluded = ctx.excluded_ids();
 
     // Phase 1 — COLLECT: stat-only walk of the local tree. The total is
     // the real file count → the scan percent is honest, 100 % = every
@@ -1282,7 +1287,17 @@ pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
         ctx.pass_progress.scan_finish_one();
         ctx.pass_progress.emit_throttled(&ctx.app);
         emit_scanning(ctx, child_rel, &mut last_scan_emit);
-        analyze_local_file(ctx, drive_ref, root_item_id, view, child_rel, path, meta).await;
+        analyze_local_file(
+            ctx,
+            drive_ref,
+            root_item_id,
+            view,
+            child_rel,
+            path,
+            meta,
+            &excluded,
+        )
+        .await;
     }
     // Scan complete: 100 % of the collected files processed.
     ctx.pass_progress.emit(&ctx.app, "analyze", None);

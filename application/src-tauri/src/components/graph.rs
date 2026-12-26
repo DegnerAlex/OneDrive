@@ -260,10 +260,6 @@ impl DriveRef {
     pub fn children_post_url(&self, parent_id: &str) -> String {
         format!("{}/items/{parent_id}/children", self.base())
     }
-
-    pub fn root_url(&self) -> String {
-        format!("{}/root", self.base())
-    }
 }
 
 pub fn join_rel(rel: &str, name: &str) -> String {

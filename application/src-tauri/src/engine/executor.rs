@@ -497,16 +497,7 @@ async fn snapshot_diverged_server_copy<R: tauri::Runtime>(
     }
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let base = conflict_backup_name(file_name, SNAPSHOT_HOST, &ts);
-    let (stem, ext) = match base.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (base.clone(), String::new()),
-    };
-    let mut backup = local_path.with_file_name(&base);
-    let mut counter = 1u32;
-    while tokio::fs::metadata(&backup).await.is_ok() {
-        backup = local_path.with_file_name(format!("{stem}.{counter}{ext}"));
-        counter += 1;
-    }
+    let backup = unique_sibling_path(local_path, &base).await;
     download_to_file(
         &drive_ref.content_url(item_id),
         token,
@@ -577,197 +568,226 @@ pub(crate) async fn execute_task_pool<R: tauri::Runtime>(
     ctx.pass_progress.set_total(tasks.len() as u64);
     ctx.pass_progress.emit(&ctx.app, "transfer", Some(0));
 
-    // --- downloads (4-parallel; conflict renames happen first) ---
+    // The original OneDrive client order: fetch fresh content first,
+    // then push local edits, then reconcile deletions (req. parity-3).
+    execute_downloads(ctx, &tasks).await?;
+    execute_uploads(ctx, &tasks).await?;
+    execute_removals(ctx, &tasks).await?;
+    Ok(tasks.len())
+}
+
+/// Guard shared by the pool phases: a task for an excluded item — or
+/// one targeting a path inside an excluded subtree (the item id alone
+/// does not reveal subtree membership) — must never run.
+fn task_is_excluded(
+    file_key: &str,
+    excluded: &[String],
+    local_guards: &[String],
+    target: &str,
+) -> bool {
+    excluded.iter().any(|e| e == file_key) || path_inside(target, local_guards)
+}
+
+/// Download phase: 4-parallel; conflict renames happen first.
+async fn execute_downloads<R: tauri::Runtime>(
+    ctx: &mut SyncContext<'_, R>,
+    tasks: &[SyncTask],
+) -> Result<(), String> {
     let download_tasks: Vec<SyncTask> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::DownloadFile)
         .cloned()
         .collect();
-    if !download_tasks.is_empty() {
-        let excluded = ctx.excluded_ids();
-        let (_, local_guards) = excluded_subtree_guards(ctx.conn, &excluded);
-        let mut jobs = Vec::with_capacity(download_tasks.len());
-        for task in &download_tasks {
-            // Defense-in-depth: a task for an excluded item must never
-            // run (exclusion transitions or pool pollution). Drop it.
-            if excluded.contains(&task.file_key) {
-                pool_remove(ctx.conn, &task.file_key);
-                ctx.pass_progress.finish_one();
-                continue;
-            }
-            let job = DownloadJob::from_task(task);
-            // ...and a task targeting a path INSIDE an excluded subtree
-            // (the item id alone does not reveal subtree membership).
-            if path_inside(&job.target.to_string_lossy(), &local_guards) {
-                pool_remove(ctx.conn, &task.file_key);
-                ctx.pass_progress.finish_one();
-                continue;
-            }
-            // Obsolete download, validated BY HASH: the row's verified
-            // baseline is exactly the queued remote version AND the local
-            // content hash still equals it — the download completed in an
-            // earlier run that died before it could drop the task.
-            // Re-downloading would fetch identical content.
-            if let Some(row) = manifest_by_item_key(ctx.conn, &task.file_key) {
-                let baseline_is_queued_remote = row.is_verified_synced()
-                    && row.remote_hash == job.remote_hash
-                    && row.prev_hash == row.remote_hash;
-                if baseline_is_queued_remote {
-                    if let Ok(local_now) = crate::hash::local_hash(&job.target) {
-                        if row.prev_hash.as_deref() == Some(local_now.as_str()) {
-                            pool_remove(ctx.conn, &task.file_key);
-                            ctx.pass_progress.finish_one();
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Download-time local revalidation (req. safety-A): the
-            // decision was made during analyze — the local copy may have
-            // changed since (a user edit, or a new file where the copy
-            // was expected absent). Never overwrite blind: drop the task
-            // and let the next pass re-decide with fresh facts.
-            if !job.conflict {
-                if let Some(expect) = &job.expected_local {
-                    let stat = tokio::fs::metadata(&job.target).await.ok();
-                    let stale = match (expect, stat.as_ref()) {
-                        (LocalExpect::Absent, Some(_)) => true,
-                        (LocalExpect::Present { .. }, None) => true,
-                        (LocalExpect::Present { size, mtime_ms }, Some(m)) => {
-                            m.len() as i64 != *size || mtime_ms_of(m) != Some(*mtime_ms)
-                        }
-                        (LocalExpect::Absent, None) => false, // absent as decided — proceed
-                    };
-                    if stale {
-                        info!(
-                            "download revalidation: {} changed since the decision — re-deciding next pass",
-                            job.label
-                        );
+    if download_tasks.is_empty() {
+        return Ok(());
+    }
+    let excluded = ctx.excluded_ids();
+    let (_, local_guards) = excluded_subtree_guards(ctx.conn, &excluded);
+    let mut jobs = Vec::with_capacity(download_tasks.len());
+    for task in &download_tasks {
+        // Defense-in-depth: exclusion transitions or pool pollution
+        // must never make an excluded item run.
+        if task_is_excluded(
+            &task.file_key,
+            &excluded,
+            &local_guards,
+            task.payload["target"].as_str().unwrap_or_default(),
+        ) {
+            pool_remove(ctx.conn, &task.file_key);
+            ctx.pass_progress.finish_one();
+            continue;
+        }
+        let job = DownloadJob::from_task(task);
+        // Obsolete download, validated BY HASH: the row's verified
+        // baseline is exactly the queued remote version AND the local
+        // content hash still equals it — the download completed in an
+        // earlier run that died before it could drop the task.
+        // Re-downloading would fetch identical content.
+        if let Some(row) = manifest_by_item_key(ctx.conn, &task.file_key) {
+            let baseline_is_queued_remote = row.is_verified_synced()
+                && row.remote_hash == job.remote_hash
+                && row.prev_hash == row.remote_hash;
+            if baseline_is_queued_remote {
+                if let Ok(local_now) = crate::hash::local_hash(&job.target) {
+                    if row.prev_hash.as_deref() == Some(local_now.as_str()) {
                         pool_remove(ctx.conn, &task.file_key);
                         ctx.pass_progress.finish_one();
                         continue;
                     }
                 }
             }
-            if job.conflict {
-                if tokio::fs::metadata(&job.target).await.is_ok() {
-                    match rename_to_conflict_backup(&job.target).await {
-                        Some(backup) => {
-                            let backup_name = backup
-                                .file_name()
-                                .map(|f| f.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            info!(
-                                "conflict: local copy of {} kept as {}",
-                                job.label, backup_name
-                            );
-                            let _ = ctx.app.emit(
-                                "sync-conflict",
-                                json!({ "file": job.label, "backup": backup_name }),
-                            );
-                        }
-                        None => {
-                            return Err(format!("conflict backup rename failed for {}", job.label));
-                        }
+        }
+        // Download-time local revalidation (req. safety-A): the
+        // decision was made during analyze — the local copy may have
+        // changed since (a user edit, or a new file where the copy was
+        // expected absent). Never overwrite blind: drop the task and
+        // let the next pass re-decide with fresh facts.
+        if !job.conflict {
+            if let Some(expect) = &job.expected_local {
+                let stat = tokio::fs::metadata(&job.target).await.ok();
+                let stale = match (expect, stat.as_ref()) {
+                    (LocalExpect::Absent, Some(_)) => true,
+                    (LocalExpect::Present { .. }, None) => true,
+                    (LocalExpect::Present { size, mtime_ms }, Some(m)) => {
+                        m.len() as i64 != *size || mtime_ms_of(m) != Some(*mtime_ms)
+                    }
+                    (LocalExpect::Absent, None) => false, // absent as decided — proceed
+                };
+                if stale {
+                    info!(
+                        "download revalidation: {} changed since the decision — re-deciding next pass",
+                        job.label
+                    );
+                    pool_remove(ctx.conn, &task.file_key);
+                    ctx.pass_progress.finish_one();
+                    continue;
+                }
+            }
+        }
+        if job.conflict {
+            if tokio::fs::metadata(&job.target).await.is_ok() {
+                match rename_to_conflict_backup(&job.target).await {
+                    Some(backup) => {
+                        let backup_name = backup
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        info!(
+                            "conflict: local copy of {} kept as {}",
+                            job.label, backup_name
+                        );
+                        let _ = ctx.app.emit(
+                            "sync-conflict",
+                            json!({ "file": job.label, "backup": backup_name }),
+                        );
+                    }
+                    None => {
+                        return Err(format!(
+                            "conflict backup rename failed for {}",
+                            job.label
+                        ));
                     }
                 }
             }
-            jobs.push(job);
-            if jobs.len() >= DOWNLOAD_BATCH_CAP {
-                info!(
-                    "executor: deferring {} queued downloads to the next pass",
-                    download_tasks.len() - jobs.len()
-                );
-                break;
-            }
         }
-        let results = run_download_batch(ctx, jobs).await?;
-        for (file_key, result) in results {
-            match result {
-                Ok(()) => pool_remove(ctx.conn, &file_key),
-                Err(e) => handle_task_failure(ctx, &file_key, &e),
-            }
+        jobs.push(job);
+        if jobs.len() >= DOWNLOAD_BATCH_CAP {
+            info!(
+                "executor: deferring {} queued downloads to the next pass",
+                download_tasks.len() - jobs.len()
+            );
+            break;
         }
     }
+    let results = run_download_batch(ctx, jobs).await?;
+    for (file_key, result) in results {
+        match result {
+            Ok(()) => pool_remove(ctx.conn, &file_key),
+            Err(e) => handle_task_failure(ctx, &file_key, &e),
+        }
+    }
+    Ok(())
+}
 
-    // --- uploads (2-parallel) ---
+/// Upload phase: 2-parallel spawned tasks.
+async fn execute_uploads<R: tauri::Runtime>(
+    ctx: &mut SyncContext<'_, R>,
+    tasks: &[SyncTask],
+) -> Result<(), String> {
     let upload_tasks: Vec<SyncTask> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::UploadFile)
         .cloned()
         .collect();
-    if !upload_tasks.is_empty() {
-        let excluded = ctx.excluded_ids();
-        let (_, local_guards) = excluded_subtree_guards(ctx.conn, &excluded);
-        let sem = Arc::new(tokio::sync::Semaphore::new(UPLOAD_CONCURRENCY));
-        let conn = ctx.conn.clone();
-        let running = ctx.running.clone();
-        let app = ctx.app.clone();
-        let token = ctx.token.to_string();
-        let mut handles = Vec::with_capacity(upload_tasks.len());
-        for task in upload_tasks {
-            if excluded.contains(&task.file_key) {
-                pool_remove(ctx.conn, &task.file_key);
-                ctx.pass_progress.finish_one();
-                continue;
-            }
-            let target = task.payload["local_path"].as_str().unwrap_or_default();
-            if path_inside(target, &local_guards) {
-                pool_remove(ctx.conn, &task.file_key);
-                ctx.pass_progress.finish_one();
-                continue;
-            }
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("upload semaphore is never closed");
-            let conn = conn.clone();
-            let running = running.clone();
-            let app = app.clone();
-            let token = token.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                let key = task.file_key.clone();
-                let result = run_upload_task(token, conn.clone(), running, app, task).await;
-                (key, result)
-            }));
-        }
-        let mut cancelled = false;
-        for handle in handles {
-            match handle.await {
-                Ok((key, Ok(()))) => pool_remove(ctx.conn, &key),
-                Ok((_, Err(e))) if e == CANCELLED => cancelled = true,
-                Ok((key, Err(e))) => handle_task_failure(ctx, &key, &e),
-                Err(join_err) => ctx.report("upload task", &format!("{join_err}")),
-            }
-            ctx.pass_progress.finish_one();
-            ctx.pass_progress.emit_throttled(&ctx.app);
-        }
-        if cancelled {
-            return Err(CANCELLED.to_string());
-        }
+    if upload_tasks.is_empty() {
+        return Ok(());
     }
+    let excluded = ctx.excluded_ids();
+    let (_, local_guards) = excluded_subtree_guards(ctx.conn, &excluded);
+    let sem = Arc::new(tokio::sync::Semaphore::new(UPLOAD_CONCURRENCY));
+    let conn = ctx.conn.clone();
+    let running = ctx.running.clone();
+    let app = ctx.app.clone();
+    let token = ctx.token.to_string();
+    let mut handles = Vec::with_capacity(upload_tasks.len());
+    for task in upload_tasks {
+        let target = task.payload["local_path"].as_str().unwrap_or_default();
+        if task_is_excluded(&task.file_key, &excluded, &local_guards, target) {
+            pool_remove(ctx.conn, &task.file_key);
+            ctx.pass_progress.finish_one();
+            continue;
+        }
+        let permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("upload semaphore is never closed");
+        let conn = conn.clone();
+        let running = running.clone();
+        let app = app.clone();
+        let token = token.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let key = task.file_key.clone();
+            let result = run_upload_task(token, conn.clone(), running, app, task).await;
+            (key, result)
+        }));
+    }
+    let mut cancelled = false;
+    for handle in handles {
+        match handle.await {
+            Ok((key, Ok(()))) => pool_remove(ctx.conn, &key),
+            Ok((_, Err(e))) if e == CANCELLED => cancelled = true,
+            Ok((key, Err(e))) => handle_task_failure(ctx, &key, &e),
+            Err(join_err) => ctx.report("upload task", &format!("{join_err}")),
+        }
+        ctx.pass_progress.finish_one();
+        ctx.pass_progress.emit_throttled(&ctx.app);
+    }
+    if cancelled {
+        return Err(CANCELLED.to_string());
+    }
+    Ok(())
+}
 
-    // --- removals (sequential; row-drop-before-delete invariant) ---
+/// Removal phase (sequential): the row-drop-before-delete invariant —
+/// a local file is deleted only after its manifest row is gone.
+async fn execute_removals<R: tauri::Runtime>(
+    ctx: &mut SyncContext<'_, R>,
+    tasks: &[SyncTask],
+) -> Result<(), String> {
     let removal_tasks: Vec<SyncTask> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::RemoveLocal)
         .cloned()
         .collect();
     for task in removal_tasks {
-        let result = match task.kind {
-            TaskKind::RemoveLocal => {
-                let target = PathBuf::from(task.payload["target"].as_str().unwrap_or_default());
-                let folder = task.payload["folder"].as_bool().unwrap_or(false);
-                if folder {
-                    remove_local_tree(ctx.conn, &target).await
-                } else {
-                    let item_id = task.payload["item_id"].as_str();
-                    remove_unchecked_file(ctx.conn, &target, item_id, None).await
-                }
-            }
-            _ => Ok(()),
+        let target = PathBuf::from(task.payload["target"].as_str().unwrap_or_default());
+        let result = if task.payload["folder"].as_bool().unwrap_or(false) {
+            remove_local_tree(ctx.conn, &target).await
+        } else {
+            let item_id = task.payload["item_id"].as_str();
+            remove_unchecked_file(ctx.conn, &target, item_id, None).await
         };
         match result {
             Ok(()) => pool_remove(ctx.conn, &task.file_key),
@@ -776,11 +796,9 @@ pub(crate) async fn execute_task_pool<R: tauri::Runtime>(
         ctx.pass_progress.finish_one();
         ctx.pass_progress.emit_throttled(&ctx.app);
     }
-    Ok(tasks.len())
+    Ok(())
 }
 
-/// One failed attempt: keep the task (retry next pass) until the attempt
-/// cap, then surface an error and drop it.
 pub(crate) fn handle_task_failure<R: tauri::Runtime>(
     ctx: &SyncContext<'_, R>,
     file_key: &str,
