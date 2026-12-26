@@ -17,28 +17,37 @@ export type SortDir = "asc" | "desc";
 
 export interface FileTableProps {
   items: DriveItem[];
-  searchMode: boolean;
   sortBy: SortKey;
   sortDir: SortDir;
   onSort: (key: SortKey) => void;
-  localPresence: Record<string, boolean>;
-  getRelPath: (item: DriveItem) => string;
-  displayName: (item: DriveItem) => string;
   uncheckedIds: string[];
   allChecked: boolean;
   onToggleAll: () => void;
-  onToggleItem: (item: DriveItem, checked: boolean) => void;
-  onRowClick: (item: DriveItem) => void;
-  onRowHover: (e: JSX.TargetedMouseEvent<HTMLTableRowElement>, text: string) => void;
-  onRowHoverLeave: () => void;
-  downloading: Record<string, boolean>;
-  onDownload: (item: DriveItem) => void;
-  canDownload: (item: DriveItem) => boolean;
+  // Body-only props: unused when part="header" (the standalone header
+  // table renders no rows).
+  searchMode?: boolean;
+  localPresence?: Record<string, boolean>;
+  getRelPath?: (item: DriveItem) => string;
+  displayName?: (item: DriveItem) => string;
+  onToggleItem?: (item: DriveItem, checked: boolean) => void;
+  onRowClick?: (item: DriveItem) => void;
+  onRowHover?: (e: JSX.TargetedMouseEvent<HTMLTableRowElement>, text: string) => void;
+  onRowHoverLeave?: () => void;
+  downloading?: Record<string, boolean>;
+  onDownload?: (item: DriveItem) => void;
+  canDownload?: (item: DriveItem) => boolean;
+  /** Progressive reveal: render only the first `limit` rows. The list
+   * grows in cheap chunks — the sidebar reacts on the FIRST frame even
+   * for ~900-row lists (one huge table layout freezes the window in
+   * WebKitGTK for seconds). */
+  limit?: number;
 }
 
 /** The file listing table: sorting, per-row sync checkboxes, local
  * presence icons, truncated names with tooltips and the download action. */
-export function FileTable(props: FileTableProps) {
+export function FileTable(props: FileTableProps & {
+  part?: "header" | "body" | "full";
+}) {
   const dir = props.sortDir === "asc" ? 1 : -1;
   const sorted = [...props.items].sort((a, b) => {
     // Folders always come first (file-manager convention).
@@ -63,6 +72,23 @@ export function FileTable(props: FileTableProps) {
     sorted.length > 0 &&
     sorted.every((item) => !props.uncheckedIds.includes(itemKey(item)));
 
+  // Body-only props with safe defaults (the header table renders no
+  // rows, so these are never used there).
+  const {
+    searchMode = false,
+    localPresence = {},
+    getRelPath = (item) => item.id ?? "",
+    displayName = (item) => item.name ?? "",
+    downloading = {},
+    canDownload: canDownloadFn = () => false,
+    onToggleItem = () => {},
+    onRowClick = () => {},
+    onRowHover = () => {},
+    onRowHoverLeave = () => {},
+    onDownload = () => {},
+    limit,
+  } = props;
+
   const th = (key: SortKey, label: string) => (
     <th style={{ cursor: "pointer", userSelect: "none" }} onClick={() => props.onSort(key)}>
       {label}{" "}
@@ -71,52 +97,83 @@ export function FileTable(props: FileTableProps) {
     </th>
   );
 
-  return (
-    <Table size="narrow" striped hoverable>
+  // part="header" | "body" | "full": the header renders OUTSIDE the
+  // scroll container (the scrollbar then never reaches it), so the table
+  // is split into two tables sharing a fixed column layout.
+  const colgroup = (
+    <colgroup>
+      <col style={{ width: "48px" }} />
+      <col style={{ width: "48px" }} />
+      <col />
+      <col style={{ width: "110px" }} />
+      <col style={{ width: "170px" }} />
+    </colgroup>
+  );
+  const tableClass = "table breeze-filetable is-fullwidth";
+  const headerTable = (
+    <Table size="narrow" className={tableClass}>
+      {colgroup}
       <thead>
         <tr>
-          <th style={{ width: "48px" }}>
-            <input
-              type="checkbox"
+          <th>
+            <label
+              className="breeze-switch"
               title="Include all listed items in sync"
-              checked={allChecked}
-              onChange={() => props.onToggleAll()}
-            />
+            >
+              <input
+                type="checkbox"
+                checked={allChecked}
+                onChange={() => props.onToggleAll()}
+              />
+              <span className="breeze-switch-track" aria-hidden="true" />
+            </label>
           </th>
-          <th style={{ width: "48px" }} title="Present in the local sync folder">
-            Local
-          </th>
+          <th title="Present in the local sync folder">Local</th>
           {th("name", "Name")}
           {th("size", "Size")}
           {th("modified", "Modified")}
         </tr>
       </thead>
+    </Table>
+  );
+  const bodyTable = (
+    <Table size="narrow" striped hoverable className={tableClass}>
+      {colgroup}
       <tbody>
-        {sorted.map((item) => {
+        {sorted.slice(0, limit ?? sorted.length).map((item) => {
           const key = itemKey(item);
           const unchecked = props.uncheckedIds.includes(key);
-          const relPath = props.getRelPath(item);
-          const local = props.localPresence[relPath] ?? false;
+          const relPath = getRelPath(item);
+          const local = localPresence[relPath] ?? false;
           const canDownload =
-            !props.searchMode && !isFolder(item) && props.canDownload(item);
+            !searchMode && !isFolder(item) && canDownloadFn(item);
           return (
             <tr
               key={key}
-              onClick={() => props.onRowClick(item)}
-              onMouseEnter={(e) => props.onRowHover(e, item.name ?? "")}
-              onMouseLeave={() => props.onRowHoverLeave()}
+              onClick={() => onRowClick(item)}
+              onMouseEnter={(e) => onRowHover(e, item.name ?? "")}
+              onMouseLeave={() => onRowHoverLeave()}
               style={{ cursor: "pointer", opacity: unchecked ? 0.45 : 1 }}
             >
               <td onClick={(e) => e.stopPropagation()}>
-                <input
-                  type="checkbox"
-                  checked={!unchecked}
-                  title={unchecked ? "Excluded from sync" : "Included in sync"}
-                  onChange={(e) => props.onToggleItem(item, e.currentTarget.checked)}
-                />
+                <label
+                  className="breeze-switch"
+                  title={
+                    unchecked ? "Excluded from sync" : "Included in sync"
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={!unchecked}
+                    onChange={(e) =>
+                      onToggleItem(item, e.currentTarget.checked)
+                    }
+                  />
+                  <span className="breeze-switch-track" aria-hidden="true" />
+                </label>
               </td>
               <td>
-                {props.searchMode ? (
+                {searchMode ? (
                   <Icon
                     color="info"
                     title="Search result (location-independent)"
@@ -138,7 +195,7 @@ export function FileTable(props: FileTableProps) {
                   {isFolder(item) ? <FaFolderOpen /> : <FaFile />}
                 </Icon>
                 <span className="breeze-name-text" title={item.name}>
-                  {props.displayName(item)}
+                  {displayName(item)}
                 </span>
                 {(item.remoteItem || item.remotePath) && (
                   <Tag
@@ -153,12 +210,12 @@ export function FileTable(props: FileTableProps) {
                   <Button
                     size="small"
                     type="button"
-                    loading={Boolean(props.downloading[key])}
+                    loading={Boolean(downloading[key])}
                     title="Save a copy to disk"
                     aria-label="Save a copy to disk"
                     onClick={(e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
                       e.stopPropagation();
-                      props.onDownload(item);
+                      onDownload(item);
                     }}
                     style={{
                       marginLeft: "auto",
@@ -184,5 +241,14 @@ export function FileTable(props: FileTableProps) {
         })}
       </tbody>
     </Table>
+  );
+
+  if (props.part === "header") return headerTable;
+  if (props.part === "body") return bodyTable;
+  return (
+    <>
+      {headerTable}
+      {bodyTable}
+    </>
   );
 }

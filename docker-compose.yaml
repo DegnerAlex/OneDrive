@@ -62,7 +62,10 @@ services:
       # ("Search" in the selection menu) launch the HOST's default browser
       - ${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}
       - ${XAUTHORITY:-/run/user/1000/.Xauthority}:/root/.Xauthority:ro
+      - ~/OneDrivePersonal:/srv/OneDrivePersonal:cached
+      - ~/OneDriveTeam:/srv/OneDriveTeam:cached
       - ./application:/srv:cached
+
       - ~/.local/share/:/root/.local/share/
       # Persistent cargo registry: gen/android references crates by absolute
       # registry paths, which must survive across `docker compose run` sessions.

@@ -2,9 +2,12 @@
 
 mod commands;
 mod components;
+mod delta;
 mod engine;
+mod hash;
 mod manifest;
 mod shared_list;
+mod task;
 
 // The Graph helpers keep their canonical `crate::graph` path.
 pub use components::graph;
@@ -23,19 +26,13 @@ pub fn run() {
                 .level(log::LevelFilter::Debug)
                 .targets([
                     // stdout: visible via `docker compose logs -f application`
-                    tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::Stdout,
-                    ),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
                     // also mirror into the webview devtools console
-                    tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::Webview,
-                    ),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
                     // persistent log file inside the container
-                    tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::LogDir {
-                            file_name: Some("onedrive".into()),
-                        },
-                    ),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("onedrive".into()),
+                    }),
                 ])
                 .build(),
         )
@@ -48,6 +45,7 @@ pub fn run() {
             commands::sync_update_settings,
             commands::sync_set_token,
             commands::sync_stop,
+            commands::sync_resync,
             commands::local_files_exist,
             commands::download_drive_file,
             commands::open_url_externally

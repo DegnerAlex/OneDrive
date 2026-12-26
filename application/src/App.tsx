@@ -4,18 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FaMicrosoft } from "react-icons/fa";
 import { debug } from "@tauri-apps/plugin-log";
-import {
-  Button,
-  Container,
-  Form,
-  Icon,
-  Notification,
-  Section,
-} from "react-bulma-components";
+import { Button, Form, Icon, Notification, Section } from "react-bulma-components";
 import {
   acquireGraphToken,
   initializeMsal,
   msalConfigured,
+  restoreSessionSilently,
   signIn,
   signOut,
 } from "./auth/msal";
@@ -24,13 +18,24 @@ import { getSetting, setSetting } from "./components/storage";
 import OneDriveBrowser from "./components/Browser";
 import type { SyncDirs } from "./components/graph";
 import { ProfileRow } from "./components/ProfileRow";
-import { StatusBar, type SyncCurrent } from "./components/StatusBar";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import {
+  StatusBar,
+  type SyncCurrent,
+  type SyncProgress,
+} from "./components/StatusBar";
+import { open as openFileDialog, confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 
 // Tauri store key: whether the background file sync should be running.
 const SYNC_RUNNING_SETTING_KEY = "syncRunning";
 const SYNC_DIRS_SETTING_KEY = "syncDirs";
 const UNCHECKED_SETTING_KEY = "uncheckedSyncIds";
+
+/** A user-facing sync event (conflict copies, restored files). */
+interface SyncNotice {
+  id: number;
+  kind: "warning";
+  text: string;
+}
 
 interface SyncEngineSettings {
   myFilesDir: string | null;
@@ -52,13 +57,15 @@ interface AppState {
   syncDirs: SyncDirs; // local target folder per view
   currentView: "my-files" | "shared-with-me"; // active sidebar view
   syncCurrent: SyncCurrent | null; // file the engine transfers right now
+  syncProgress: SyncProgress | null; // status-bar progress (null → hidden)
+  notices: SyncNotice[]; // conflict / restore notifications (max 5)
 }
 
 export default class App extends Component<AppProps, AppState> {
   state: AppState = {
     user: null,
     authError: "",
-    authBusy: msalConfigured,
+    authBusy: false,
     syncRunning: false,
     syncError: "",
     avatar: null,
@@ -67,11 +74,16 @@ export default class App extends Component<AppProps, AppState> {
     syncDirs: {},
     currentView: "my-files",
     syncCurrent: null,
+    syncProgress: null,
+    notices: [],
   };
 
   // Timer id lives outside state: it never affects rendering.
   private syncTokenTimer?: number;
   private unlisteners: Promise<() => void>[] = [];
+  private noticeId = 0;
+  private progressHideTimer?: number;
+  private lastProgressApply = 0;
 
   componentDidMount() {
     this.unlisteners.push(
@@ -89,11 +101,53 @@ export default class App extends Component<AppProps, AppState> {
       }),
       // The engine idles while sync folders are missing.
       listen("sync-paused", (event) => {
-        this.setState({ syncError: `Sync paused: ${String(event.payload)}` });
+        this.setState({
+          syncError: `Sync paused: ${String(event.payload)}`,
+          syncProgress: null,
+        });
       }),
       // The file currently being transferred (null when idle).
       listen("sync-current", (event) => {
         this.setState({ syncCurrent: event.payload as SyncCurrent | null });
+      }),
+      // Status-bar progress: percent + units, throttled to ~150 ms apart.
+      // An "idle" phase keeps the final state visible for a moment, then
+      // the bar hides itself.
+      listen("sync-progress-percent", (event) => {
+        if (this.progressHideTimer !== undefined) {
+          window.clearTimeout(this.progressHideTimer);
+          this.progressHideTimer = undefined;
+        }
+        const progress = event.payload as SyncProgress;
+        if (progress.phase === "idle") {
+          this.progressHideTimer = window.setTimeout(() => {
+            this.progressHideTimer = undefined;
+            this.setState({ syncProgress: null });
+          }, 1500);
+          this.lastProgressApply = 0;
+          return;
+        }
+        // Intermediate per-task events are DROPPED — applying every event
+        // would re-render the whole app tree ~7 times per second.
+        const now = Date.now();
+        if (now - this.lastProgressApply < 300) return;
+        this.lastProgressApply = now;
+        this.setState({ syncProgress: progress });
+      }),
+      // Conflict flow: the local copy was kept as a backup, the server
+      // version now sits under the original name (req. remote-5).
+      listen("sync-conflict", (event) => {
+        const p = event.payload as { file: string; backup: string };
+        this.pushNotice(
+          `Conflict: your local copy of ${p.file} was kept as ${p.backup} — ` +
+            `the version from OneDrive is now in place.`,
+        );
+      }),
+      // Restore flow: a deleted local file came back / a modified copy
+      // was kept because the server copy changed (req. remote-7).
+      listen("sync-conflict-restore", (event) => {
+        const p = event.payload as { file: string; reason: string };
+        this.pushNotice(`${p.file}: ${p.reason}`);
       }),
     );
     this.syncTokenTimer = window.setInterval(() => {
@@ -107,6 +161,9 @@ export default class App extends Component<AppProps, AppState> {
   componentWillUnmount() {
     if (this.syncTokenTimer !== undefined) {
       window.clearInterval(this.syncTokenTimer);
+    }
+    if (this.progressHideTimer !== undefined) {
+      window.clearTimeout(this.progressHideTimer);
     }
     for (const promise of this.unlisteners.splice(0)) {
       void promise.then((unlisten) => unlisten());
@@ -124,6 +181,42 @@ export default class App extends Component<AppProps, AppState> {
       void debug(`[onedrive] sync token refresh failed: ${error}`);
     }
   }
+
+  /** Push a sync notice: warning color, dismissable, auto-expire after
+   * 30 s, at most 5 visible at once (req. remote-7 UI). */
+  private pushNotice(text: string): void {
+    const id = ++this.noticeId;
+    const notice: SyncNotice = { id, kind: "warning", text };
+    this.setState((prev) => ({
+      notices: [...prev.notices, notice].slice(-5),
+    }));
+    window.setTimeout(() => this.removeNotice(id), 30_000);
+  }
+
+  private removeNotice(id: number): void {
+    this.setState((prev) => ({
+      notices: prev.notices.filter((n) => n.id !== id),
+    }));
+  }
+
+  /** Full re-sync: drop the manifest, task pool, delta links and hash
+   * history; the engine rebuilds everything from a two-sided full walk
+   * (req. parity-9 / local-storage-2). */
+  private handleFullResync = async (): Promise<void> => {
+    const ok = await confirmDialog(
+      "Full re-sync rebuilds the local sync state from scratch " +
+        "(all files are compared again with OneDrive). This can take a " +
+        "while and does not delete any files. Continue?",
+      { title: "Full re-sync", kind: "warning" },
+    );
+    if (!ok) return;
+    try {
+      await invoke("sync_resync");
+      void debug("[onedrive] full re-sync requested");
+    } catch (error) {
+      void debug(`[onedrive] full re-sync failed: ${error}`);
+    }
+  };
 
   /** Start/pause the background file sync; persisted across restarts. */
   private handleToggleSync = (): void => {
@@ -175,35 +268,58 @@ export default class App extends Component<AppProps, AppState> {
     try {
       const user = await initializeMsal();
       this.setState({ user, authBusy: false });
-      // Warm the Rust-side shared list right after sign-in so the
-      // "Shared with me" view opens instantly later.
       if (user) {
-        preloadSharedList(user);
-        // If sync was running before the restart, restart the engine.
-        const running = await getSetting<boolean>(SYNC_RUNNING_SETTING_KEY);
-        if (running === true) {
-          this.setState({ syncRunning: true });
-          void this.startSyncEngine();
-        }
-        void (async () => {
-          try {
-            const token = await acquireGraphToken(user);
-            await Promise.allSettled([
-              this.loadAvatar(token),
-              this.loadProfileName(token),
-              this.loadWebUrl(token),
-            ]);
-          } catch (error) {
-            void debug(`[onedrive] profile load failed: ${error}`);
-          }
-        })();
-        void this.restoreSyncDirs();
+        this.postSignIn(user);
+        return;
       }
+      // No cached account: restore the Entra session silently in the
+      // BACKGROUND — the sign-in button must stay clickable immediately
+      // (blocking the UI on hidden-iframe round-trips left it spinning
+      // with invisible text for a minute on slow networks).
+      void this.restoreSessionInBackground();
     } catch (error) {
       this.setState({
         authError: error instanceof Error ? error.message : String(error),
         authBusy: false,
       });
+    }
+  }
+
+  /** Everything that happens once an account is available. */
+  private postSignIn(user: AccountInfo): void {
+    // Warm the Rust-side shared list right after sign-in so the
+    // "Shared with me" view opens instantly later.
+    preloadSharedList(user);
+    // If sync was running before the restart, restart the engine.
+    void (async () => {
+      const running = await getSetting<boolean>(SYNC_RUNNING_SETTING_KEY);
+      if (running === true) {
+        this.setState({ syncRunning: true });
+        void this.startSyncEngine();
+      }
+      void this.restoreSyncDirs();
+    })();
+    void (async () => {
+      try {
+        const token = await acquireGraphToken(user);
+        await Promise.allSettled([
+          this.loadAvatar(token),
+          this.loadProfileName(token),
+          this.loadWebUrl(token),
+        ]);
+      } catch (error) {
+        void debug(`[onedrive] profile load failed: ${error}`);
+      }
+    })();
+  }
+
+  /** Background silent-SSO restore: upgrades the sign-in screen to the
+   * signed-in UI when the session comes back. */
+  private async restoreSessionInBackground(): Promise<void> {
+    const restored = await restoreSessionSilently();
+    if (restored && !this.state.user) {
+      this.setState({ user: restored, authError: "" });
+      this.postSignIn(restored);
     }
   }
 
@@ -401,6 +517,7 @@ export default class App extends Component<AppProps, AppState> {
             onOpenInBrowser={() => void this.handleOpenInBrowser()}
             onChooseSyncDir={() => void this.handleChooseSyncDir()}
             onClearSyncDir={() => void this.handleClearSyncDir()}
+            onResync={() => void this.handleFullResync()}
           />
           <OneDriveBrowser
             user={this.state.user}
@@ -420,7 +537,7 @@ export default class App extends Component<AppProps, AppState> {
 
     return (
       <>
-        <Form.Field>
+        <Form.Field style={{ display: "flex", justifyContent: "center" }}>
           <Button
             color="primary"
             size="large"
@@ -478,30 +595,66 @@ export default class App extends Component<AppProps, AppState> {
               </Notification>
             )}
           </div>
+          {/* Sync notices (conflict / restore): warning stack above the
+              status bar, newest last, dismissable, auto-expiring. */}
+          {this.state.notices.length > 0 && (
+            <div className="breeze-notices">
+              {this.state.notices.map((notice) => (
+                <Notification
+                  key={notice.id}
+                  color={notice.kind}
+                  className="breeze-notice"
+                >
+                  <span className="breeze-notice-text">{notice.text}</span>
+                  <button
+                    type="button"
+                    className="breeze-notice-close"
+                    aria-label="Dismiss"
+                    onClick={() => this.removeNotice(notice.id)}
+                  >
+                    ×
+                  </button>
+                </Notification>
+              ))}
+            </div>
+          )}
           <StatusBar
             syncRunning={this.state.syncRunning}
             current={this.state.syncCurrent}
+            progress={this.state.syncProgress}
           />
         </Section>
       );
     }
 
-    // Signed out: centered sign-in screen.
+    // Signed out: the sign-in screen, centered in the window on BOTH
+    // axes (a plain flex wrapper — no Bulma Section padding/interference).
     return (
-      <Section
+      <div
         style={{
-          ...frameStyle,
           height: "100vh",
+          boxSizing: "border-box",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
           justifyContent: "center",
+          background: "var(--breeze-bg)",
         }}
       >
-        <Container textAlign="centered">
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: "1rem",
+          }}
+        >
           {this.renderMicrosoftAuth()}
           {this.state.authError && (
             <Notification color="danger">{this.state.authError}</Notification>
           )}
-        </Container>
-      </Section>
+        </div>
+      </div>
     );
   }
 }

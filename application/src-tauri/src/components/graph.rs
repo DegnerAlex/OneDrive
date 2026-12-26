@@ -3,12 +3,67 @@
 
 use serde_json::Value;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 pub const CANCELLED: &str = "__cancelled__";
+
+/// Test-only override for the Graph base URL (points at the mock server).
+#[cfg(test)]
+static GRAPH_BASE_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_graph_base(url: &str) {
+    *GRAPH_BASE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(url.to_string());
+}
+
+#[cfg(test)]
+pub fn reset_graph_base() {
+    *GRAPH_BASE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+/// Test helper: redirect the Graph base URL for the duration of the
+/// guard, serialized across tests (the override is process-global).
+#[cfg(test)]
+pub(crate) static GRAPH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub struct GraphBaseGuard(std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for GraphBaseGuard {
+    fn drop(&mut self) {
+        reset_graph_base();
+    }
+}
+
+#[cfg(test)]
+pub fn set_graph_base_for_test(url: &str) -> GraphBaseGuard {
+    let guard = GraphBaseGuard(GRAPH_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner()));
+    set_graph_base(url);
+    guard
+}
+
+/// Active base URL: the mock server during tests, Graph otherwise.
+pub fn graph_base() -> String {
+    #[cfg(test)]
+    {
+        if let Some(url) = GRAPH_BASE_OVERRIDE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return url.to_string();
+        }
+    }
+    GRAPH_BASE.to_string()
+}
 
 /// One shared client for the whole app (connection pooling).
 pub fn http_client() -> &'static reqwest::Client {
@@ -23,6 +78,73 @@ pub fn http_client() -> &'static reqwest::Client {
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
+
+/// Send a request with bounded self-healing:
+/// - HTTP 429/503 (throttle / temporary unavailability) → honor
+///   `Retry-After` and retry — up to a few attempts. A single retry is
+///   not enough under heavy load: the follow-up request lands in the
+///   same throttled window and the pass dies on an error the next
+///   attempt would have ridden out;
+/// - network-level failures (DNS, connect, dropped connection) → one
+///   quick retry after 2 s — a transient blip must not fail a whole
+///   sync pass and scare the user with an error the next pass would
+///   have silently recovered from.
+pub(crate) async fn send_with_backoff(
+    req: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let mut throttled = 0u32;
+    let mut retried_network = false;
+    loop {
+        let result = req
+            .try_clone()
+            .ok_or("request not replayable")?
+            .send()
+            .await;
+        match result {
+            Ok(resp)
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+            {
+                throttled += 1;
+                if throttled > MAX_THROTTLE_RETRIES {
+                    return Ok(resp); // surfaced to the caller; the next pass retries
+                }
+                let wait = resp
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(5)
+                    .clamp(2, 30);
+                log::info!(
+                    "graph: throttled ({}) — retry {throttled}/{MAX_THROTTLE_RETRIES} after {wait}s",
+                    resp.status()
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            }
+            Ok(resp) => return Ok(resp),
+            Err(e) if !retried_network => {
+                log::info!("graph: transient request failure ({e}) — retrying once");
+                retried_network = true;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(format!("request failed: {e}")),
+        }
+    }
+}
+
+/// True when an error string describes server-side throttling (HTTP
+/// 429/503). Throttle errors must NOT trigger the full-walk fallback —
+/// a walk multiplies the request volume ~700× and deepens the very
+/// throttle that caused it; the delta link stays valid, so deferring to
+/// the next pass is strictly better.
+pub(crate) fn is_throttle_error(error: &str) -> bool {
+    error.contains("429") || error.contains("503")
+}
+
+/// How many times a throttled (429/503) request is retried while
+/// honoring Retry-After. Total wait is bounded by the per-retry cap.
+pub(crate) const MAX_THROTTLE_RETRIES: u32 = 4;
 
 pub fn field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(|v| v.as_str())
@@ -41,12 +163,7 @@ pub async fn graph_paged(url: &str, token: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut next = Some(url.to_string());
     while let Some(current) = next {
-        let resp = client
-            .get(&current)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
+        let resp = send_with_backoff(client.get(&current).bearer_auth(token)).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -66,16 +183,20 @@ pub async fn graph_paged(url: &str, token: &str) -> Result<Vec<Value>, String> {
 
 /// Single-item Graph GET as JSON.
 pub async fn graph_request_item(url: &str, token: &str) -> Result<Value, String> {
-    let resp = http_client()
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    let resp = send_with_backoff(http_client().get(url).bearer_auth(token)).await?;
     if !resp.status().is_success() {
         return Err(format!("{url} -> {}", resp.status()));
     }
     resp.json().await.map_err(|e| format!("bad json: {e}"))
+}
+
+/// The OneDrive-for-Business content hash of a Graph item
+/// (`file.hashes.quickXorHash`, base64). Personal accounts use SHA-256 —
+/// the caller treats a missing hash as "verify skipped".
+pub fn remote_hash(item: &Value) -> Option<&str> {
+    item.pointer("/file/hashes/quickXorHash")
+        .and_then(|v| v.as_str())
+        .filter(|h| !h.is_empty())
 }
 
 /// How to address a drive: own (/me/drive), another user's
@@ -91,10 +212,11 @@ pub enum DriveRef {
 impl DriveRef {
     /// Root of the drive; every endpoint hangs off this.
     pub fn base(&self) -> String {
+        let graph = graph_base();
         match self {
-            DriveRef::Me => format!("{GRAPH_BASE}/me/drive"),
-            DriveRef::Drive(d) => format!("{GRAPH_BASE}/drives/{d}"),
-            DriveRef::User(u) => format!("{GRAPH_BASE}/users/{u}/drive"),
+            DriveRef::Me => format!("{graph}/me/drive"),
+            DriveRef::Drive(d) => format!("{graph}/drives/{d}"),
+            DriveRef::User(u) => format!("{graph}/users/{u}/drive"),
         }
     }
 
@@ -153,6 +275,10 @@ pub fn join_rel(rel: &str, name: &str) -> String {
 
 /// Stream a drive item to disk. Returns Ok(true) when content was
 /// written, Ok(false) when the local copy already matches (skip).
+///
+/// No total request timeout: a multi-GB file must be allowed to take
+/// minutes. Instead a per-chunk idle guard (60 s without data) fails a
+/// stalled transfer, and throttling (429/503) honors `Retry-After` once.
 pub async fn download_to_file(
     url: &str,
     token: &str,
@@ -168,12 +294,15 @@ pub async fn download_to_file(
             }
         }
     }
-    let resp = http_client()
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
+    // Disable the client's total timeout for this request; liveness is
+    // enforced per chunk below.
+    let resp = send_with_backoff(
+        http_client()
+            .get(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(u64::MAX / 2)),
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(format!("download {url} -> {}", resp.status()));
     }
@@ -181,7 +310,17 @@ pub async fn download_to_file(
         .await
         .map_err(|e| format!("create {dest:?} failed: {e}"))?;
     let mut resp = resp;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read failed: {e}"))? {
+    let idle = std::time::Duration::from_secs(60);
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Ok(chunk) => chunk.map_err(|e| format!("read failed: {e}"))?,
+            Err(_) => {
+                return Err(format!("download stalled: no data for 60s ({dest:?})"));
+            }
+        };
+        let Some(chunk) = chunk else {
+            break; // EOF — complete
+        };
         if !running.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());
         }
@@ -189,6 +328,8 @@ pub async fn download_to_file(
             .await
             .map_err(|e| format!("write failed: {e}"))?;
     }
-    file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("flush failed: {e}"))?;
     Ok(true)
 }

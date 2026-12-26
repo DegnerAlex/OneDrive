@@ -23,7 +23,14 @@ const msalConfig: Configuration = {
     // Redirect URI registered in Azure. Falls back to the webview origin:
     // http://localhost:1420 (dev) / tauri://localhost (production).
     redirectUri: redirectUri || window.location.origin,
+    // After a logout the browser MUST come back to the app — without
+    // this the webview stays stranded on Microsoft's "You have signed
+    // out" page and the sign-in screen never shows.
+    postLogoutRedirectUri: redirectUri || window.location.origin,
   },
+  // Slow networks must not fail the hidden-iframe flows: the bridge
+  // waits for the silent iframe's response this long (default is tight).
+  system: { iframeBridgeTimeout: 15000 },
   // Persist the token cache across app restarts (webview reload).
   cache: { cacheLocation: "localStorage" },
 };
@@ -42,6 +49,52 @@ export const GRAPH_SCOPES = [
 
 let msalInstance: PublicClientApplication | null = null;
 let initialized = false;
+
+/** Serialize all silent token requests: MSAL creates a hidden iframe per
+ * acquireTokenSilent call, and parallel iframes contend for the browser's
+ * per-authority state — bursts of parallel requests (the app fires
+ * several at startup) reliably end in `BrowserAuthError: timed_out`.
+ * Serializing makes every call after the first hit the token cache
+ * instead. */
+let tokenQueue: Promise<unknown> = Promise.resolve();
+
+function serializeTokenRequest<T>(fn: () => Promise<T>): Promise<T> {
+  const run = tokenQueue.then(fn, fn);
+  tokenQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** Transient MSAL failures that a retry can fix (hidden-iframe timeouts,
+ * network blips) — interaction-required errors are NOT retryable, they
+ * mean the user must sign in again. */
+function isTransientAuthError(error: unknown): boolean {
+  const message = String(error ?? "").toLowerCase();
+  return message.includes("timed_out") || message.includes("network");
+}
+
+/** Retry a transient-failing async operation with increasing backoff. */
+async function withRetries<T>(
+  label: string,
+  fn: () => Promise<T>,
+  delaysMs: number[] = [1000, 3000, 7000],
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (attempt >= delaysMs.length || !isTransientAuthError(error)) {
+        throw error;
+      }
+      void warn(
+        `[onedrive] ${label} transient failure (${String(error)}) — retrying in ${delaysMs[attempt]} ms`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+    }
+  }
+}
 
 function instance(): PublicClientApplication {
   if (!msalConfigured) {
@@ -66,14 +119,26 @@ export async function initializeMsal(): Promise<AccountInfo | null> {
     await app.handleRedirectPromise();
     initialized = true;
   }
-  const cached = app.getAllAccounts()[0] ?? null;
-  if (cached) return cached;
-  // No cached session — try silent SSO with the Entra ID session cookie.
+  return app.getAllAccounts()[0] ?? null;
+}
+
+/** No cached MSAL account but maybe an Entra ID session cookie — restore
+ * the session silently (hidden iframe). Runs in the BACKGROUND so the
+ * sign-in button stays clickable; retries are kept short. Returns null
+ * when the restore fails — the manual sign-in screen is the fallback. */
+export async function restoreSessionSilently(): Promise<AccountInfo | null> {
+  if (!msalConfigured) return null;
+  const app = instance();
   try {
-    const result = await app.ssoSilent({ scopes: GRAPH_SCOPES });
+    const result = await withRetries(
+      "session restore",
+      () =>
+        serializeTokenRequest(() => app.ssoSilent({ scopes: GRAPH_SCOPES })),
+      [1000, 4000],
+    );
     return result.account ?? app.getAllAccounts()[0] ?? null;
   } catch (error) {
-    void warn(`[onedrive] silent SSO failed: ${error}`);
+    void warn(`[onedrive] silent session restore failed: ${error}`);
     return null;
   }
 }
@@ -91,16 +156,22 @@ export async function signOut(account: AccountInfo): Promise<void> {
   await app.logoutRedirect({ account });
 }
 
-/** Get an access token for Microsoft Graph, silently if possible. */
+/** Get an access token for Microsoft Graph, silently if possible.
+ * Serialized (one hidden iframe at a time) and retried on transient
+ * failures. */
 export async function acquireGraphToken(
   account: AccountInfo,
 ): Promise<string> {
   const app = instance();
   try {
-    const result = await app.acquireTokenSilent({
-      scopes: GRAPH_SCOPES,
-      account,
-    } satisfies SilentRequest);
+    const result = await withRetries("token renewal", () =>
+      serializeTokenRequest(() =>
+        app.acquireTokenSilent({
+          scopes: GRAPH_SCOPES,
+          account,
+        } satisfies SilentRequest),
+      ),
+    );
     return result.accessToken;
   } catch (error) {
     if (error instanceof InteractionRequiredAuthError) {

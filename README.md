@@ -36,12 +36,15 @@ The whole dev loop — the frontend (Vite dev server) and the native part (Rust 
 ### Sync engine (Rust, background tokio task)
 
 - **Bidirectional** — a download pass walks the remote tree iteratively and fetches changes into the view's folder; an upload pass walks the local tree and pushes files not yet in the manifest.
+- **Content identity** — OneDrive-for-Business QuickXorHash computed locally with the identical algorithm; every transfer is verified against the server-side hash before it is marked synced.
+- **Verified baseline** — the manifest stores the last verified-synced version (`prev_hash`) plus the observed `local_hash`/`remote_hash`; "changed" decisions compare against the baseline, never against timestamps alone.
 - **Uploads** — via chunked upload sessions (5 MiB chunks); an empty placeholder item is created first (a 409 conflict adopts the existing item), and missing remote subfolders are created automatically along the path.
-- **Conflict safety** — a SQLite manifest (WAL mode) stores the synced-state signature of every item (size + mtime, eTag/cTag). Locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<mtime>` instead.
-- **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; the sweep is throttled per row.
-- **Instant reaction** — a recursive filesystem watcher (`notify`) queues newly created local files for upload within seconds instead of waiting for the next poll; full passes repeat every 60 seconds.
-- **Hot reconfiguration** — exclusions, target folders and token swaps apply while the engine is running (an epoch bump wakes it immediately); restarting the sync aborts and replaces the previous engine task.
-- **Resilience** — a 401 triggers a hot token refresh without an engine restart; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
+- **Remote monitoring** — the Graph **delta API** with a persisted `deltaLink` per root; expired links (HTTP 410) and transient failures fall back to a full walk, and a weekly integrity walk self-heals drift.
+- **Durable task pool** — a SQLite table holds one task per file (the newest decision replaces the previous one); tasks survive restarts, are revalidated by content hash before execution, and failed ones retry up to 5 times before surfacing an error.
+- **Conflict safety** — locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<date>` instead (host + date exactly once, no stacking on repeats).
+- **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; rows outside the current sync folder are scope leftovers and never touch the server.
+- **Instant reaction** — a recursive filesystem watcher (`notify`) bumps the engine epoch within ~1 s; a clean pass picks changes up in ~2–5 s. Status-bar events show the file being scanned/downloaded/uploaded.
+- **Resilience** — 401 triggers a hot token refresh without an engine restart; throttling honors `Retry-After`, transient network errors retry once in-request; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
 
 ### UI
 
@@ -66,6 +69,118 @@ docker compose up
 2. **Start** launches the Rust engine: downloads land in the per-view folders, new local files are uploaded (placeholder + chunked upload session), local deletions are mirrored when the remote version is unchanged.
 3. Excluding an item (checkbox) removes its local copy (renaming locally modified ones) and deletes it on the server if versions match.
 4. A recursive fs watcher makes new files upload within seconds; passes repeat every 60 s.
+
+## Sync algorithm (detailed)
+
+The engine keeps **all sync state in one local SQLite database** (`app data dir/sync.sqlite`, WAL mode) and repeats a **pass** every ≤ 60 seconds — woken instantly by filesystem events or hot settings updates. The engine code is split by responsibility: `engine/analyze.rs` (decision matrix + remote/local scans that *fill* the pool), `engine/executor.rs` (drains the pool), `engine/tombstones.rs` (deletion mirroring), `engine/cleanup.rs` (local removals) and `engine/conflict.rs` (backup naming).
+
+### Storage
+
+| Table | Purpose |
+|---|---|
+| `manifest` | one row per synced item: identity (item id, drive ref, view, rel/local path), server identity (`eTag`/`cTag`), size/mtime, and three content hashes — `local_hash`, `remote_hash`, and `prev_hash` (the last **verified-synced** version) |
+| `tasks` | durable task pool; **one row per file** (`file_key` PRIMARY KEY) — the newest decision replaces the previous one; survives restarts and crashes |
+| `hash_history` | append-only journal of every version observed on either side; deduplicated by `(item_key, hash, side)`, the newest 20 kept per file |
+| `state` | delta links per root, weekly-walk counters, the exclusion snapshot and excluded-subtree path guards |
+
+### One pass
+
+```mermaid
+flowchart TD
+    START(["fs event or ≤60 s timer"]) --> REC["Reconcile exclusions"]
+    REC -->|"re-checked"| RC["Clear delta links → full walk this pass"]
+    REC -->|"newly excluded"| NE["Drop rows + local copies<br/>modified copies kept as backups"]
+    REC --> T["Process tombstones<br/>fs-watcher deletions"]
+    T -->|"remote unchanged"| D1["DELETE server copy + drop row"]
+    T -->|"remote changed"| D2["Restore content + notify"]
+    T --> RA["Remote analyze<br/>delta API, full-walk fallback"]
+    RA -->|"new / changed remote"| P1["Download task"]
+    RA -->|"local and remote changed"| P2["Conflict task"]
+    RA -->|"remote removed"| P3["RemoveLocal task"]
+    RA -->|"locally modified, remote intact"| SKIP["no-op<br/>upload analysis decides"]
+    RA --> LA["Local analyze<br/>size + mtime + QuickXorHash"]
+    LA -->|"new / changed local"| P4["Upload task"]
+    LA -->|"content already on server"| BASE["Adopt baseline<br/>no transfer"]
+    LA -->|"mtime only moved"| HEAL["Refresh row<br/>no task"]
+    SKIP --> EX["Executor drains the pool"]
+    P1 --> EX
+    P2 --> EX
+    P3 --> EX
+    P4 --> EX
+    BASE --> EX
+    HEAL --> EX
+    EX --> DL["Downloads, 4 parallel<br/>≤250 per pass<br/>conflict backups first"]
+    DL --> V1{"QuickXorHash match?"}
+    V1 -->|"yes"| UP["Uploads, 2 parallel"]
+    V1 -->|"no"| RTRY["attempts + 1<br/>never marked synced"]
+    UP --> V2{"QuickXorHash match?"}
+    V2 -->|"yes"| RM["Removals<br/>row dropped before delete"]
+    V2 -->|"no"| RTRY
+    RTRY --> SW["Sweep: rows without a local file<br/>inside the CURRENT folder only"]
+    RM --> SW
+    SW -->|"remote unchanged"| DEL["DELETE server copy"]
+    SW -->|"remote changed"| REST["Restore + notify"]
+    SW -->|"row outside folder"| KEEP["drop row, server kept"]
+    DEL --> UI["sync-updated → UI refresh"]
+    REST --> UI
+    KEEP --> UI
+    UI --> IDLE(["idle ≤60 s, woken by events"])
+```
+
+### Decision matrix (per item)
+
+| Local state | Remote vs baseline | Action |
+|---|---|---|
+| matches baseline | changed | Download (overwrite in place) |
+| matches baseline | unchanged | nothing |
+| modified locally | changed | **Conflict**: backup `name.<host>.<date>.ext` + download |
+| modified locally | unchanged | nothing (local edit, upload task) |
+| missing locally | changed | Download (restore + notify) |
+| missing locally | unchanged | nothing (sweep deletes server copy) |
+| — | removed remotely, local untouched | delete local copy |
+| — | removed remotely, local modified | keep modified copy as backup + notify |
+
+On the local side the cheap check (size + mtime) is only trusted for rows with a **verified baseline** (`prev_hash == local_hash`); anything else is hashed and re-decided, so a lost upload task is re-enqueued instead of silently orphaning an edit.
+
+### Task lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued: analyze enqueues, one row per file
+    Queued --> Running: executor, downloads before uploads
+    Running --> Synced: hash verification passed
+    Synced --> [*]: row + hash history updated, task removed
+    Running --> Retrying: hash mismatch or network error
+    Retrying --> Queued: attempts + 1
+    Retrying --> Dropped: 5 failures
+    Dropped --> [*]: sync-error surfaced
+```
+
+### Safety invariants
+
+- A transfer is marked synced only after a **QuickXorHash verification** against the server-side hash; a mismatched file is never recorded.
+- `prev_hash` advances only after a successful transfer, and every success appends to `hash_history`.
+- A local file is deleted only after its manifest row is gone — except conflict backups and verified in-place overwrites.
+- Locally modified files are never overwritten under their original name; they are backed up first, and the backup is never uploaded (`name.<host>.<date>` is recognized and shielded).
+- Excluded items — and entire excluded subtrees, recognized by recorded path guards — never touch the server; re-checking an item clears the delta links so the next walk re-syncs it.
+- The deletion sweep only acts on rows inside the **current** sync folder: switching folders drops stale rows without touching the server.
+- Stale tasks are revalidated **by content hash** before execution; a killed process never leaves a task that would re-transfer identical data.
+- All Graph requests honor `Retry-After` and retry transient network errors once; throttling and blips self-heal without failing the pass.
+
+### Reaction time
+
+| Phase | Cost |
+|---|---|
+| fs event → engine wake | ≤ 1 s (1 s sleep granularity) |
+| delta analyze + local scan | ~1–3 s (hash cache, stale-while-revalidate shared list) |
+| executor pickup | downloads first, then uploads |
+| full walks (after transitions, weekly) | ~1–2 min — the status bar shows the file being scanned |
+
+### Recovery
+
+- **Crash / restart** — pending pool tasks resume from SQLite.
+- **Full re-sync** — the profile-row button clears every table and rebuilds from a two-sided walk.
+- **Server-side data safety net** — deleted items remain in the OneDrive recycle bin for ~30 days.
 
 ## Implementation notes
 
@@ -111,7 +226,38 @@ docker compose up
 - `notify` — recursive filesystem watcher
 - `serde` / `serde_json` — serialization
 - `chrono` — date/time handling
+- `quickxorhash` — QuickXorHash (OneDrive for Business content identity)
 - `log` — logging facade
+
+## Release verification checklist (real OneDrive)
+
+Run `docker compose up` against a real tenant and walk the matrix —
+these are the scenarios the automated mock-Graph test suite
+(`cargo test --lib`) covers deterministically:
+
+1. **First sync** — choose both sync folders, start sync: the manifest
+   is seeded, all remote files download, a deltaLink is stored.
+2. **No-op pass** — wait for the next pass with no changes: nothing
+   re-uploads or re-downloads.
+3. **Web-side edit** — edit a file on onedrive.com: the local copy is
+   refreshed in place within a pass.
+4. **Local edit** — edit a synced file locally: the new version uploads.
+5. **Conflict** — edit the same file locally AND on the web: the local
+   copy is kept as `name.<hostname>.<date>.ext` (host + date exactly
+   once, no stacking on repeats), the web version takes the original
+   name, and a notification appears.
+6. **Local delete (unchanged remote)** — delete a file locally: the
+   server copy is removed too.
+7. **Local delete (changed remote)** — delete a file locally after
+   editing it on the web: the server content is restored locally and a
+   notification explains why.
+8. **Remote delete** — delete a file on the web: an untouched local
+   copy disappears; a locally modified copy is kept as a marked backup.
+9. **Full re-sync** — press "Full re-sync": every sync table
+   (`manifest`, `tasks`, `hash_history`, `state`) is cleared and
+   rebuilt from a two-sided walk.
+10. **Restart recovery** — queue work (e.g. a large upload), kill the
+    app mid-pass, restart: pending tasks resume from the sqlite pool.
 
 ## License
 

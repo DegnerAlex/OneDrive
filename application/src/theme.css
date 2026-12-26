@@ -46,9 +46,48 @@ body {
   border: none;
   border-radius: 3px;
   /* No vertical padding: the 36px row starts flush at the panel top.
-     Right padding is zero so the Sync folder button's right edge lines
-     up with the Search button / file table below. */
-  padding: 0 0 0 0.5rem;
+     No horizontal padding either: the toolbar's marginLeft aligns the
+     Refresh button's LEFT edge with the file list block's left edge,
+     and the right edge lines up with the Search button / file table. */
+  padding: 0;
+}
+
+/* Refresh button: borderless, flush with the file-list edge; a subtle
+   Breeze hover (rounded background + accent icon). */
+.breeze-toolbar .breeze-refresh {
+  border: none;
+  background: transparent;
+  /* Fixed square (36×36, matching the toolbar row height): Bulma's
+     inline-flex button would otherwise be width-squeezed by the
+     toolbar's flex row. Higher specificity than `.breeze-toolbar
+     .button`, min/max lock the box against Bulma padding rules. */
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  max-width: 36px;
+  box-sizing: border-box;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.breeze-refresh:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+.breeze-refresh .icon {
+  color: var(--breeze-text-dim);
+  transition: color 120ms ease;
+}
+
+.breeze-refresh:hover .icon {
+  color: var(--breeze-accent);
+}
+
+.breeze-refresh:focus:not(:active) {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
 }
 
 /* Everything in the toolbar sits on one baseline-aligned line */
@@ -189,6 +228,72 @@ body {
 /* Table — Dolphin-like view: plain header, subtle row separators      */
 /* ------------------------------------------------------------------ */
 
+/* Sync switches (a restyled checkbox — semantics and keyboard behavior
+   are unchanged): ON = included in sync (Breeze accent), OFF = excluded. */
+.breeze-switch {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  position: relative;
+}
+
+/* The real input stays focusable and covers the whole switch: native
+   label toggling + keyboard support, invisible. */
+.breeze-switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.breeze-switch-track {
+  width: 34px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--breeze-bg-pressed);
+  border: 1px solid var(--breeze-border);
+  position: relative;
+  display: inline-block;
+  transition: background 120ms ease;
+  flex-shrink: 0;
+}
+
+.breeze-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fcfcfc;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms ease;
+}
+
+.breeze-switch input:checked + .breeze-switch-track {
+  background: var(--breeze-accent);
+  border-color: var(--breeze-accent);
+}
+
+.breeze-switch input:checked + .breeze-switch-track::after {
+  transform: translateX(16px);
+}
+
+.breeze-switch input:focus-visible + .breeze-switch-track {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .breeze-switch-track,
+  .breeze-switch-track::after {
+    transition: none;
+  }
+}
+
 .table {
   color: var(--breeze-text);
   width: 100%;
@@ -202,6 +307,26 @@ body {
   font-weight: 600;
   text-transform: none;
   vertical-align: middle;
+}
+
+/* The header table sits OUTSIDE the scroll container (the scrollbar
+   cannot reach it), so no sticky positioning is needed — and no divider:
+   the first row starts without a top border. */
+.breeze-filelist .table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.breeze-filelist .table thead th {
+  border: none;
+  background: #f3f4f5;
+  color: var(--breeze-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  vertical-align: middle;
+  height: 36px;
+  padding: 0 0.75rem;
 }
 
 .table td {
@@ -225,14 +350,60 @@ body {
 }
 
 /* ------------------------------------------------------------------ */
-/* Sidebar (Places panel): flat items, selection = Breeze blue         */
+/* Sidebar (Places panel): vertical icon+name buttons, selection =      */
+/* Breeze blue                                                         */
 /* ------------------------------------------------------------------ */
 
+.breeze-sidebar {
+  /* Flex column: the buttons stack cleanly — no inline-flow overlap. */
+  display: flex;
+  flex-direction: column;
+}
+
 .breeze-sidebar .button {
+  /* Content flow, bottom-anchored: the label sits DIRECTLY above the
+     icon with a fixed gap, both centered on the same axis. The button
+     height comes from the JSX (label-length dependent), so nothing can
+     stretch or overlap. The active switch is INSTANT: Bulma's 294ms
+     background fade makes the highlight lag behind the spinner. */
+  transition: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  width: 43px;
+  padding: 12px 0 14px;
+  margin-bottom: 0.5rem;
   background: transparent;
   border-color: transparent;
   border-radius: 3px;
-  justify-content: center;
+}
+
+.breeze-sidebar-label {
+  /* Vertical spine text; rotate(180deg) flips the run so the name reads
+     BOTTOM-TO-TOP inside its own (auto-sized) box. */
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  transform: rotate(180deg);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.breeze-sidebar-icon {
+  /* Higher specificity than Bulma's ".button .icon" rules: zero the
+     icon margins Bulma adds for horizontal buttons (they push the icon
+     off the shared center axis) and pin its box to the glyph size. */
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  margin-inline-start: 0 !important;
+  margin-inline-end: 0 !important;
+  width: 1.75rem !important;
+  height: 1.75rem !important;
+  font-size: 1.75rem;
 }
 
 .breeze-sidebar .button:hover {
@@ -477,19 +648,66 @@ body {
   background-clip: content-box;
 }
 
+/* ------------------------------------------------------------------ */
+/* Sync notices: dismissable warning stack above the status bar        */
+/* ------------------------------------------------------------------ */
+
+.breeze-notices {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.breeze-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.85em;
+}
+
+.breeze-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.breeze-notice-close {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: var(--breeze-text-dim);
+  font-size: 1.1em;
+  line-height: 1;
+  padding: 0 0.25rem;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.breeze-notice-close:hover {
+  color: var(--breeze-text);
+  background: var(--breeze-bg-hover);
+}
+
 /* Bottom status bar: current sync activity. */
 .breeze-statusbar {
+  position: relative; /* anchors the full-width progress overlay */
   flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  padding: 0.25rem 0.75rem;
+  padding: 0.35rem 0.75rem;
   margin: 0.5rem -0.5rem -0.5rem -0.5rem;
-  min-height: 1.75rem;
+  min-height: 2.4rem;
   background: var(--breeze-bg-alt);
   border-top: 1px solid var(--breeze-border);
-  color: var(--breeze-text-dim);
-  font-size: 0.85em;
+  color: var(--breeze-text);
+  font-size: 1em;
   white-space: nowrap;
   overflow: hidden;
 }
@@ -501,4 +719,67 @@ body {
 
 .breeze-statusbar .breeze-statusbar-active {
   color: var(--breeze-accent);
+}
+
+/* Progress overlay: a full-width 4px track pinned to the bar's bottom
+   edge, with the percent number centered inside the bar (on top of the
+   status text). */
+.breeze-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 8px;
+  background: var(--breeze-border);
+  border-radius: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.breeze-progress-fill {
+  height: 100%;
+  width: 0;
+  background: var(--breeze-accent);
+  border-radius: 2px;
+  transition: width 200ms ease;
+}
+
+.breeze-progress-fill-indeterminate {
+  width: 30% !important;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .breeze-progress-fill-indeterminate {
+    animation: breeze-progress-slide 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes breeze-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(433%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .breeze-progress-fill-indeterminate {
+    width: 50% !important;
+  }
+}
+
+.breeze-progress-label {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--breeze-accent-text);
+  background: var(--breeze-bg-alt);
+  padding: 0 0.35rem;
+  border-radius: 3px;
+  pointer-events: none;
 }

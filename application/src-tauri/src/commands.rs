@@ -43,7 +43,12 @@ pub async fn sync_start(
     app: AppHandle,
 ) -> Result<(), String> {
     engine.running.store(false, Ordering::Relaxed);
-    if let Some(handle) = engine.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    if let Some(handle) = engine
+        .handle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
         handle.abort();
     }
     *engine.excluded.lock().unwrap_or_else(|p| p.into_inner()) = settings.excluded_ids.clone();
@@ -97,16 +102,42 @@ pub async fn sync_set_token(
     Ok(())
 }
 
+/// Full re-sync (req. parity-9 / local-storage-2): drop and rebuild
+/// every sync structure — the task pool, the manifest, the delta links
+/// and the hash history are cleared; the next pass does a full two-sided
+/// walk and re-seeds fresh deltaLinks. Preferences (folders, unchecked
+/// items) are untouched.
+#[tauri::command]
+pub async fn sync_resync(engine: State<'_, SyncEngine>, app: AppHandle) -> Result<(), String> {
+    use crate::manifest::open_manifest_db;
+    let conn = open_manifest_db(&app)?;
+    conn.execute_batch(
+        "DELETE FROM tasks;
+         DELETE FROM manifest;
+         DELETE FROM hash_history;
+         DELETE FROM state;",
+    )
+    .map_err(|e| format!("resync: {e}"))?;
+    // Wake the engine: the next pass rebuilds everything from scratch.
+    engine.epoch.fetch_add(1, Ordering::Relaxed);
+    log::info!("[onedrive] full re-sync requested: sync structures cleared");
+    Ok(())
+}
+
 /// Stop the background sync engine.
 #[tauri::command]
 pub async fn sync_stop(engine: State<'_, SyncEngine>) -> Result<(), String> {
     engine.running.store(false, Ordering::Relaxed);
-    if let Some(handle) = engine.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    if let Some(handle) = engine
+        .handle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
         handle.abort();
     }
     Ok(())
 }
-
 
 /// Stream a drive item to an arbitrary local path (the save dialog).
 #[tauri::command]
@@ -116,8 +147,7 @@ pub async fn download_drive_file(
     dest_path: String,
     access_token: String,
 ) -> Result<(), String> {
-    let drive_ref =
-        DriveRef::from_tag(&drive_ref_tag).ok_or("unknown drive reference")?;
+    let drive_ref = DriveRef::from_tag(&drive_ref_tag).ok_or("unknown drive reference")?;
     let url = drive_ref.content_url(&item_id);
     let resp = http_client()
         .get(&url)
@@ -142,17 +172,16 @@ pub async fn download_drive_file(
             .await
             .map_err(|e| format!("write failed: {e}"))?;
     }
-    file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("flush failed: {e}"))?;
     Ok(())
 }
 
 /// For each relative path (within the view's sync folder) report whether
 /// the file exists on local disk — powers the "local presence" column.
 #[tauri::command]
-pub async fn local_files_exist(
-    dir: String,
-    rel_paths: Vec<String>,
-) -> Result<Vec<bool>, String> {
+pub async fn local_files_exist(dir: String, rel_paths: Vec<String>) -> Result<Vec<bool>, String> {
     let base = std::path::Path::new(&dir);
     Ok(rel_paths
         .iter()

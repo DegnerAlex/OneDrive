@@ -1,6 +1,6 @@
 import { Component } from "preact";
 import type { AccountInfo } from "@azure/msal-browser";
-import { FaGlobe, FaMicrosoft, FaPause, FaPlay } from "react-icons/fa";
+import { FaGlobe, FaMicrosoft, FaPause, FaPlay, FaSyncAlt } from "react-icons/fa";
 import { Button, Form, Icon } from "react-bulma-components";
 import { SyncFolderPicker } from "./SyncFolderPicker";
 import type { SourceView, SyncDirs } from "./graph";
@@ -18,6 +18,7 @@ interface ProfileRowProps {
   onOpenInBrowser: () => void;
   onChooseSyncDir: () => void;
   onClearSyncDir: () => void;
+  onResync: () => void;
 }
 
 /** Profile row: avatar, user name, sync/sign-out/open-in-browser buttons
@@ -64,7 +65,7 @@ export class ProfileRow extends Component<ProfileRowProps> {
     return (
       /* Indent the profile row by the sidebar width so it lines up with
          the file list column instead of hovering over the sidebar. */
-      <Form.Field style={{ paddingLeft: "calc(64px + 0.75rem)" }}>
+      <Form.Field style={{ paddingLeft: "calc(43px + 0.75rem)" }}>
         <div
           style={{
             display: "flex",
@@ -108,6 +109,16 @@ export class ProfileRow extends Component<ProfileRowProps> {
               <span>{this.props.syncRunning ? "Pause" : "Start"}</span>
             </Button>
             {this.renderOpenInBrowser()}
+            <Button
+              color="light"
+              onClick={this.props.onResync}
+              title="Rebuild the local sync state from scratch (compare every file with OneDrive again)"
+            >
+              <Icon>
+                <FaSyncAlt />
+              </Icon>
+              <span>Full re-sync</span>
+            </Button>
             <Button
               color="light"
               onClick={this.props.onSignOut}

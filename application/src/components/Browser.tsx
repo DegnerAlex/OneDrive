@@ -63,6 +63,10 @@ interface BrowserState {
   uncheckedIds: string[]; // item keys excluded from future disk sync
   localPresence: Record<string, boolean>; // rel path → file on disk?
   tooltip: { text: string; x: number; y: number } | null;
+  // Progressive body reveal: number of rows currently rendered (null =
+  // everything). Lets the sidebar react on a cheap first frame even for
+  // ~900-row lists, whose single-pass table layout freezes the window.
+  visibleRows: number | null;
 }
 
 export default class OneDriveBrowser extends Component<
@@ -75,6 +79,30 @@ export default class OneDriveBrowser extends Component<
   },
   BrowserState
 > {
+  /** Progress/status events re-render App several times per second; this
+   * heavy file table must not re-render from PARENT-driven updates unless
+   * its actual inputs change. The component's OWN state updates (loaded
+   * items, presence, search, sort…) always render — Preact consults this
+   * hook for setState updates too, so the state identity is checked
+   * first. */
+  shouldComponentUpdate(
+    nextProps: Readonly<{
+      user: AccountInfo;
+      syncRunning: boolean;
+      syncDirs: Record<string, string>;
+      currentView: SourceView;
+    }>,
+    nextState: Readonly<BrowserState>,
+  ): boolean {
+    if (this.state !== nextState) return true;
+    return (
+      this.props.user !== nextProps.user ||
+      this.props.syncRunning !== nextProps.syncRunning ||
+      this.props.syncDirs !== nextProps.syncDirs ||
+      this.props.currentView !== nextProps.currentView
+    );
+  }
+
   state: BrowserState = {
     view: "my-files",
     crumbs: [ROOT_CRUMB],
@@ -94,11 +122,19 @@ export default class OneDriveBrowser extends Component<
     uncheckedIds: [],
     localPresence: {},
     tooltip: null,
+    visibleRows: null, // progressive body reveal: null = all rows
   };
 
   // Listeners are cleaned up on unmount (they return promises).
   private unlisteners: Promise<() => void>[] = [];
+  private renderedView: SourceView | null = null;
+  private loadingScheduled = false;
+  private revealTimer: number | undefined;
+
+  /** Row chunk for the progressive reveal (see FileTable.limit). */
+  private static readonly ROW_CHUNK = 120;
   private presenceTimer?: number;
+  private pendingRefresh = false; // sync-updated arrived mid-load
 
   componentDidMount() {
     this.unlisteners.push(
@@ -109,14 +145,21 @@ export default class OneDriveBrowser extends Component<
           this.state.view === "shared-with-me" &&
           this.state.crumbs.length === 1
         ) {
-          void this.load(undefined, undefined, true);
+          // SILENT refresh (no spinner): the stale list is already on
+          // screen — the freshly built one replaces it in place.
+          void this.silentRefresh(true);
         }
       }),
       // After every sync pass: refresh the listing SILENTLY (no spinner,
       // no flicker) so deleted/added files and local-presence icons stay
-      // current even while a folder is open.
+      // current even while a folder is open. A refresh arriving while a
+      // load is in flight is DEFERRED, not dropped — otherwise a pass
+      // finishing during navigation would leave stale presence icons.
       listen("sync-updated", () => {
-        if (this.state.loading) return;
+        if (this.state.loading) {
+          this.pendingRefresh = true;
+          return;
+        }
         void this.silentRefresh();
       }),
     );
@@ -128,6 +171,7 @@ export default class OneDriveBrowser extends Component<
     if (this.presenceTimer !== undefined) {
       window.clearTimeout(this.presenceTimer);
     }
+    this.stopReveal();
     for (const promise of this.unlisteners.splice(0)) {
       void promise.then((unlisten) => unlisten());
     }
@@ -163,14 +207,24 @@ export default class OneDriveBrowser extends Component<
     view: SourceView = this.state.view,
     force = false,
   ): Promise<void> => {
-    // Switch the sidebar highlight, breadcrumbs and the loading state
-    // IMMEDIATELY — before the data arrives (no waiting for the fetch).
+    // PHASE 1 — switch the sidebar highlight and breadcrumbs FIRST, in
+    // their own paint: the button reacts before any spinner appears.
+    void debug(`[onedrive] load: applying immediate switch to "${view}" (highlight first)`);
+    this.stopReveal();
     this.setState({
       crumbs,
       view,
-      loading: true,
       error: "",
       sharedWarning: "",
+    });
+    // PHASE 2 — show the Loading state on the NEXT frame, after the
+    // highlight has painted. If the data already arrived by then (fast
+    // cache), the spinner is skipped entirely.
+    this.loadingScheduled = true;
+    requestAnimationFrame(() => {
+      if (this.loadingScheduled) {
+        this.setState({ loading: true });
+      }
     });
     if (this.props.onViewChange) this.props.onViewChange(view);
     try {
@@ -178,26 +232,72 @@ export default class OneDriveBrowser extends Component<
         crumbs.length === 1
           ? await listView(this.props.user, view, force)
           : await listChildren(this.props.user, crumbs);
+      void debug(
+        `[onedrive] load done: "${view}" → ${result.items.length} items`,
+      );
+      this.loadingScheduled = false;
+      // Progressive reveal: first paint with a small row chunk so the
+      // sidebar/loading switch on a CHEAP frame; the rest of the rows
+      // materializes over the following frames.
+      this.stopReveal();
       this.setState({
         items: result.items,
         sharedWarning: result.sharedWarning,
         counts: result.counts,
         loading: false,
         statusTick: this.state.statusTick + 1,
+        visibleRows:
+          result.items.length > OneDriveBrowser.ROW_CHUNK ? OneDriveBrowser.ROW_CHUNK : null,
       });
       this.schedulePresenceCheck();
+      this.revealRest();
+      this.flushPendingRefresh();
     } catch (error) {
       void warn(
         `[onedrive] load failed (${view}, depth ${crumbs.length}): ${error}`,
       );
+      this.loadingScheduled = false;
       this.setState({
         loading: false,
         error: error instanceof Error ? error.message : String(error),
       });
+      this.flushPendingRefresh();
     }
   };
 
+  /** Grow the visible row chunk until the whole body is rendered. Each
+   * step paints quickly (layout of one chunk), so the UI stays alive. */
+  private revealRest = (): void => {
+    const total = (this.state.searchResults ?? this.state.items).length;
+    if (this.state.visibleRows == null || this.state.visibleRows >= total) {
+      return;
+    }
+    this.revealTimer = window.setTimeout(() => {
+      const next = Math.min(
+        total,
+        (this.state.visibleRows ?? 0) + OneDriveBrowser.ROW_CHUNK,
+      );
+      this.setState({ visibleRows: next });
+      this.revealRest();
+    }, 40);
+  };
+
+  private stopReveal = (): void => {
+    if (this.revealTimer !== undefined) {
+      window.clearTimeout(this.revealTimer);
+      this.revealTimer = undefined;
+    }
+  };
+
+  /** Run a deferred silent refresh once the current load is done. */
+  private flushPendingRefresh = (): void => {
+    if (!this.pendingRefresh || this.state.loading) return;
+    this.pendingRefresh = false;
+    void this.silentRefresh();
+  };
+
   private switchView = (view: SourceView) => {
+    void debug(`[onedrive] switchView: click on "${view}" (current "${this.state.view}")`);
     if (view !== this.state.view || this.state.crumbs.length > 1) {
       this.setState({ searchResults: null, searchLabel: "", searchInput: "" });
       void this.load([ROOT_CRUMB], view);
@@ -208,13 +308,13 @@ export default class OneDriveBrowser extends Component<
    * view/folder and bumps the status tick so local-presence icons update.
    * Root views go through their cache (cheap); folder listings are always
    * fetched fresh (a single request). */
-  private silentRefresh = async (): Promise<void> => {
+  private silentRefresh = async (force = false): Promise<void> => {
     const crumbs = this.state.crumbs;
     const view = this.state.view;
     try {
       const result =
         crumbs.length === 1
-          ? await listView(this.props.user, view, false)
+          ? await listView(this.props.user, view, force)
           : await listChildren(this.props.user, crumbs);
       // User navigated or switched views while we were fetching — drop it.
       if (this.state.crumbs !== crumbs || this.state.view !== view) {
@@ -235,9 +335,16 @@ export default class OneDriveBrowser extends Component<
           sharedWarning: result.sharedWarning,
           statusTick: state.statusTick + 1,
           searchResults: state.searchResults ? searchResults : null,
+          visibleRows:
+            result.items.length > OneDriveBrowser.ROW_CHUNK
+              ? (state.visibleRows ?? OneDriveBrowser.ROW_CHUNK)
+              : null,
         };
       });
+      this.stopReveal();
+      this.revealRest();
       this.schedulePresenceCheck();
+      this.flushPendingRefresh();
     } catch (error) {
       void debug(`[onedrive] silent refresh failed: ${error}`);
     }
@@ -537,8 +644,12 @@ export default class OneDriveBrowser extends Component<
   };
 
   renderSidebar() {
+    if (this.renderedView !== this.state.view) {
+      this.renderedView = this.state.view;
+      void debug(`[onedrive] sidebar: REPAINT with active view "${this.state.view}"`);
+    }
     return (
-      <div className="breeze-sidebar" style={{ width: "64px", flexShrink: 0 }}>
+      <div className="breeze-sidebar" style={{ width: "43px", flexShrink: 0 }}>
         {VIEWS.map(({ key, label, icon }) => (
           <Button
             key={key}
@@ -546,20 +657,19 @@ export default class OneDriveBrowser extends Component<
             color={this.state.view === key ? "primary" : "white"}
             onClick={() => this.switchView(key)}
             style={{
-              marginBottom: "0.25rem",
-              padding: "0.5rem 0",
-              height: "5rem",
+              /* Height follows the label length: ~9.3px per character
+                 (15px vertical text) + paddings/gap/icon (~64px). The
+                 content then always sits at the BOTTOM of the button —
+                 the text ends just above the icon with a fixed gap. */
+              height: Math.round(label.length * 9.3) + 64,
+              marginBottom: "0.5rem",
+              padding: "12px 0 14px",
             }}
             title={label}
             aria-label={label}
           >
-            <Icon
-              style={{
-                width: "2.66rem",
-                height: "2.66rem",
-                fontSize: "2.66rem",
-              }}
-            >
+            <span className="breeze-sidebar-label">{label}</span>
+            <Icon className="breeze-sidebar-icon" aria-hidden="true">
               {icon}
             </Icon>
           </Button>
@@ -581,10 +691,10 @@ export default class OneDriveBrowser extends Component<
       >
         <Button
           type="button"
+          className="breeze-refresh"
           onClick={this.handleRefresh}
           title="Refresh"
           aria-label="Refresh"
-          style={{ border: "none", background: "transparent" }}
         >
           <Icon>
             <FaSync />
@@ -632,7 +742,35 @@ export default class OneDriveBrowser extends Component<
       : name;
   };
 
-  renderItems() {
+  /** Non-scrolling header of the file list (a table with thead only). */
+  renderItemsHeader() {
+    const { error, searchResults, items, uncheckedIds } = this.state;
+    if (error || searchResults) {
+      // No sortable header for error/search-result views — the columns
+      // would not line up with the free-form content below.
+      return null;
+    }
+    // The header switch reflects the CURRENT listing (same check-all
+    // semantics as the body table's header did before the split).
+    const allChecked =
+      items.length > 0 &&
+      items.every((item) => !uncheckedIds.includes(itemKey(item)));
+    return (
+      <FileTable
+        part="header"
+        items={[]}
+        sortBy={this.state.sortBy}
+        sortDir={this.state.sortDir}
+        onSort={(key) => this.handleSort(key)}
+        uncheckedIds={uncheckedIds}
+        allChecked={allChecked}
+        onToggleAll={() => this.handleToggleAll()}
+      />
+    );
+  }
+
+  /** Scrolling body of the file list (a table with tbody only). */
+  renderItemsBody() {
     const { loading, error, sharedWarning, searchResults, searchLabel } =
       this.state;
     const displayItems = searchResults ?? this.state.items;
@@ -674,7 +812,9 @@ export default class OneDriveBrowser extends Component<
           </Notification>
         ) : (
           <FileTable
+            part="body"
             items={displayItems}
+            limit={this.state.visibleRows ?? undefined}
             searchMode={Boolean(searchResults)}
             sortBy={this.state.sortBy}
             sortDir={this.state.sortDir}
@@ -742,9 +882,9 @@ export default class OneDriveBrowser extends Component<
       >
         <div
           style={{
-            // Align the breadcrumbs panel with the content column — it
-            // never spans the sidebar's horizontal space.
-            marginLeft: "calc(64px + 0.75rem)",
+            // Align the breadcrumbs panel with the LEFT edge of the file
+            // list block: places sidebar (43px) + the row's gap (0.75rem).
+            marginLeft: "calc(43px + 0.75rem)",
             flexShrink: 0,
             flexGrow: 0,
           }}
@@ -813,26 +953,46 @@ export default class OneDriveBrowser extends Component<
                 constant full height so the field never collapses with the
                 content. */}
             <div
+              className="breeze-filelist"
               style={{
                 flex: 1,
                 minHeight: 0,
-                overflowY: "auto",
-                overflowX: "hidden",
                 display: "flex",
                 flexDirection: "column",
+                /* The border lives on the fixed FRAME, not on the
+                   scrolling content: it never scrolls away. */
+                background: "var(--breeze-bg-alt, #fcfcfc)",
+                border: "1px solid var(--breeze-border, #bdc3c7)",
+                borderRadius: 3,
+                boxSizing: "border-box",
+                overflow: "hidden",
               }}
             >
+              {/* Header: a separate table OUTSIDE the scroll container —
+                  the scrollbar physically cannot reach it. The wrapper's
+                  background matches the header cells so the 10px
+                  scrollbar-gutter strip does not show a white gap. */}
               <div
                 style={{
-                  minHeight: "100%",
-                  display: "flex",
-                  flexDirection: "column",
-                  background: "var(--breeze-bg-alt, #fcfcfc)",
-                  border: "1px solid var(--breeze-border, #bdc3c7)",
-                  borderRadius: 3,
+                  flexShrink: 0,
+                  paddingRight: 10,
+                  background: "#f3f4f5",
                 }}
               >
-                {this.renderItems()}
+                {this.renderItemsHeader()}
+              </div>
+              {/* Body: the only scrolling area. Its classic scrollbar
+                  already takes 10px of the content width — exactly the
+                  header's paddingRight — so the columns align. */}
+              <div
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  overflowY: "auto",
+                  overflowX: "hidden",
+                }}
+              >
+                {this.renderItemsBody()}
               </div>
             </div>
           </div>

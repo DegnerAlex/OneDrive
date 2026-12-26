@@ -114,8 +114,11 @@ export function itemWebUrl(item: DriveItem): string | undefined {
 /** Authenticated Graph request with automatic token acquisition. */
 async function graphRequest<T>(user: AccountInfo, url: string): Promise<T> {
   const token = await acquireGraphToken(user);
+  // A stalled connection must not hold the file list on "Loading…"
+  // forever — abort after 30 s and surface an error instead.
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
@@ -311,20 +314,26 @@ export function preloadSharedList(user: AccountInfo): void {
   })();
 }
 
-/** Try to serve the shared-with-me view from the Rust cache. */
-async function sharedListFromRustCache(): Promise<DriveItem[] | null> {
+/** Try to serve the shared-with-me view from the Rust cache. The list
+ * is returned EVEN WHEN OLDER THAN THE REFRESH TTL: switching views must
+ * never wait on a full Graph re-listing — a stale list renders instantly
+ * and the cache rebuild happens in the background (preloadSharedList +
+ * the "shared-list-updated" forced refresh). `fresh` tells the caller
+ * whether a background rebuild is advisable. */
+async function sharedListFromRustCache(): Promise<{
+  items: DriveItem[];
+  fresh: boolean;
+} | null> {
   try {
     const cached = await invoke<CachedSharedList | null>("graph_shared_list");
-    if (
-      cached &&
-      cached.items.length &&
-      Date.now() - cached.fetchedAtMs < VIEW_CACHE_TTL_MS
-    ) {
+    if (cached && cached.items.length) {
+      const ageMs = Date.now() - cached.fetchedAtMs;
+      const fresh = ageMs < VIEW_CACHE_TTL_MS;
       void debug(
-        `[onedrive] rust cache hit: ${cached.items.length} items, ` +
-          `age ${Math.round((Date.now() - cached.fetchedAtMs) / 1000)}s`,
+        `[onedrive] rust cache: ${cached.items.length} items, ` +
+          `age ${Math.round(ageMs / 1000)}s (${fresh ? "fresh" : "stale — serving instantly, rebuilding in background"})`,
       );
-      return cached.items;
+      return { items: cached.items, fresh };
     }
   } catch (error) {
     void debug(`[onedrive] rust cache unavailable: ${error}`);
@@ -368,10 +377,14 @@ export async function listView(
     counts.root = items.length;
   } else if (view === "shared-with-me") {
     // Fast path: the Rust backend prefetched the list after sign-in.
+    // Even a STALE cache is served instantly (never wait on Graph);
+    // a background rebuild then refreshes the view via the
+    // "shared-list-updated" event.
     const cached = await sharedListFromRustCache();
     if (cached) {
-      counts.insights = cached.length;
-      mergeUnique(items, cached);
+      counts.insights = cached.items.length;
+      mergeUnique(items, cached.items);
+      if (!cached.fresh) preloadSharedList(user);
     } else {
       // Slow path (also warms the Rust cache for next time).
       try {
