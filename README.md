@@ -1,5 +1,8 @@
 # OneDrive
 
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/b2c0452f-2b37-4577-93df-8ebe9305d637" />
+
+
 A **native Linux OneDrive desktop client** built with Tauri 2 + Preact: browse your OneDrive, and keep any folders on your machine continuously in sync with the cloud — in both directions, with a background engine that reacts to changes within seconds.
 
 At its core it is a full **two-way sync engine** (Rust background task) with content-hash verified transfers, a durable local task pool, delta-API change monitoring, conflict-safe backups and deletion mirroring — wrapped in a KDE-Breeze-styled file browser. Authentication uses standard Microsoft OAuth, so both personal and work/school accounts work.
