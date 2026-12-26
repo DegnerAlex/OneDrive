@@ -406,6 +406,29 @@ export default class OneDriveBrowser extends Component<
   };
 
   private openFile = async (item: DriveItem): Promise<void> => {
+    // A file that exists in the sync folder opens LOCALLY — the host's
+    // default application (its default editor) instead of the web
+    // redirect. The manifest is the source of truth (queried by the
+    // drive item id; shared entries pass their REMOTE id): it covers
+    // search results — where the folder-relative presence map does not
+    // apply — and the race before a fresh presence check completes.
+    if (!isFolder(item)) {
+      const itemId = item.remoteItem?.id ?? item.id;
+      if (itemId) {
+        try {
+          const localPath = await invoke<string | null>("local_path_for_item", {
+            itemId,
+          });
+          if (localPath) {
+            await invoke("open_local_file", { path: localPath });
+            return;
+          }
+        } catch (error) {
+          void warn(`[onedrive] open local file failed: ${error}`);
+          // fall through to the web URL
+        }
+      }
+    }
     const url = itemWebUrl(item);
     if (!url) {
       this.setState({ error: `No URL to open for "${item.name}".` });

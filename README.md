@@ -4,7 +4,7 @@ A **native Linux OneDrive desktop client** built with Tauri 2 + Preact: browse y
 
 At its core it is a full **two-way sync engine** (Rust background task) with content-hash verified transfers, a durable local task pool, delta-API change monitoring, conflict-safe backups and deletion mirroring — wrapped in a KDE-Breeze-styled file browser. Authentication uses standard Microsoft OAuth, so both personal and work/school accounts work.
 
-The development environment runs entirely in Docker containers (no host Rust/Node toolchain needed); the built app is a regular desktop window (Wayland / X11).
+The development environment runs entirely in Docker containers (no host Rust/Node toolchain needed); the built app is a regular desktop window running natively on Wayland.
 
 ## Features
 
@@ -180,7 +180,6 @@ stateDiagram-v2
 ## Implementation notes
 
 - **`network_mode: host`** — frontend and Tauri talk to the host directly; HMR and the dev server work without port forwarding.
-- **GDK_BACKEND=x11** — WebKitGTK does not receive file drops on native Wayland, so the webview runs under XWayland.
 - **APPIMAGE_EXTRACT_AND_RUN=1** — `linuxdeploy` (the AppImage bundler) is itself an AppImage and cannot mount squashfs without FUSE.
 - **Host D-Bus with privilege drop** — URLs and the app open through the host's `xdg-desktop-portal`; helper calls (`gdbus`) run via `setpriv` with the bus owner's uid, since the container may run as root and the host session bus rejects other uids.
 - **`cargo-registry` volume** — persistent cargo registry: `gen/android` references crates by absolute paths, which must survive across `docker compose run` sessions.

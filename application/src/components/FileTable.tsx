@@ -236,7 +236,13 @@ export function FileTable(props: FileTableProps & {
                   </Button>
                 )}
               </td>
-              <td>{isFolder(item) ? "—" : formatSize(itemSize(item))}</td>
+              <td>
+                {isFolder(item)
+                  ? item.folder?.childCount != null
+                    ? `${item.folder.childCount} items`
+                    : "—"
+                  : formatSize(itemSize(item))}
+              </td>
               <td className="hide-narrow">
                 {item.lastModifiedDateTime
                   ? new Date(item.lastModifiedDateTime).toLocaleString()

@@ -48,7 +48,9 @@ pub fn run() {
             commands::sync_resync,
             commands::local_files_exist,
             commands::download_drive_file,
-            commands::open_url_externally
+            commands::open_url_externally,
+            commands::open_local_file,
+            commands::local_path_for_item
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -190,15 +190,50 @@ pub async fn local_files_exist(dir: String, rel_paths: Vec<String>) -> Result<Ve
         .collect())
 }
 
-/// Open a URL in the HOST's default browser. The container has no
-/// browser/gvfs, so we talk to the host's xdg-desktop-portal over the
-/// mounted D-Bus session bus, with xdg-open/gio as fallbacks.
-///
+/// Percent-encode a path into a `file://` URI. Escapes everything
+/// outside the unreserved set plus `/` — German umlauts and spaces in
+/// file names must not break the URI.
+fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Translate a CONTAINER sync path to the HOST path for portal calls.
+/// The sync folders are bind-mounted (`~/OneDrivePersonal:/srv/…`), so
+/// the host's portal cannot resolve `/srv/…` — the host-side prefix is
+/// injected via the compose environment. When the env vars are absent
+/// (app runs natively, not in a container) the path is used as-is.
+fn resolve_host_path(path: &str) -> String {
+    let translate = |container_prefix: &str, env_key: &str| -> Option<String> {
+        let host_prefix = std::env::var(env_key).ok()?;
+        if host_prefix.is_empty() {
+            return None;
+        }
+        path.strip_prefix(container_prefix)
+            .map(|rest| format!("{host_prefix}{}", if rest.is_empty() { "" } else { rest }))
+    };
+    translate("/srv/OneDrivePersonal", "ONEDRIVE_HOST_PERSONAL")
+        .or_else(|| translate("/srv/OneDriveTeam", "ONEDRIVE_HOST_TEAM"))
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Open a URI through the HOST session: xdg-desktop-portal first (the
+/// reliable route from containers), xdg-open and gio as fallbacks.
+/// `local_fallback` is the path visible INSIDE this process (the bind
+/// mount) for the xdg-open/gio fallbacks — the portal needs the HOST
+/// path in `uri`, but the container-side tools only see `/srv/…`.
 /// The host session bus only accepts connections from the uid that owns
 /// it, and the app may run as root — so every helper call drops
 /// privileges to the bus owner's uid via setpriv.
-#[tauri::command]
-pub async fn open_url_externally(url: String) -> Result<(), String> {
+fn open_via_host(uri: &str, local_fallback: Option<&str>) -> Result<(), String> {
     use std::process::Command;
 
     // unix:path=/run/user/<uid>/bus → <uid>
@@ -220,6 +255,9 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
     };
 
     // 1) xdg-desktop-portal (host) — the reliable route from containers.
+    // NOTE the doubled segment: gdbus splits the argument at the LAST
+    // dot into interface + method, so the interface is
+    // org.freedesktop.portal.OpenURI and the METHOD is OpenURI.
     let portal = run(
         "gdbus",
         &[
@@ -230,9 +268,9 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
             "--object-path",
             "/org/freedesktop/portal/desktop",
             "--method",
-            "org.freedesktop.portal.OpenURI",
+            "org.freedesktop.portal.OpenURI.OpenURI",
             "",   // parent window
-            &url, // uri
+            uri,  // uri
             "{}", // options
         ],
     );
@@ -248,7 +286,8 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
     }
 
     // 2) xdg-open (as the host user, $BROWSER of the host session applies)
-    if let Ok(out) = run("xdg-open", &[&url]) {
+    let fallback = local_fallback.unwrap_or(uri);
+    if let Ok(out) = run("xdg-open", &[fallback]) {
         if out.status.success() {
             return Ok(());
         }
@@ -260,7 +299,7 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
     }
 
     // 3) gio (last resort — fails without gvfs)
-    if let Ok(out) = run("gio", &["open", &url]) {
+    if let Ok(out) = run("gio", &["open", fallback]) {
         if out.status.success() {
             return Ok(());
         }
@@ -272,4 +311,56 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
     }
 
     Err("no URL opener available (gdbus/xdg-open/gio)".into())
+}
+
+/// Open a http(s) URL in the HOST's default browser (see `open_via_host`).
+#[tauri::command]
+pub async fn open_url_externally(url: String) -> Result<(), String> {
+    open_via_host(&url, None)
+}
+
+/// Open a LOCAL file with the host's default application (the default
+/// editor for its MIME type). Used when the clicked file already exists
+/// in the sync folder — the local copy replaces the web redirect. The
+/// container path is translated to the host path first (bind mounts
+/// `/srv/…` ↔ `~/…`), so the host's portal resolves the file.
+#[tauri::command]
+pub async fn open_local_file(path: String) -> Result<(), String> {
+    let host_path = resolve_host_path(&path);
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("local file not found: {path}"));
+    }
+    open_via_host(&file_uri(&host_path), Some(&path))
+}
+
+/// Resolve the LOCAL path of a synced file by its drive item id — the
+/// manifest is authoritative (works for search results too, where the
+/// folder-relative presence map does not apply). `None` when the file
+/// was never synced. Shared entries must pass the REMOTE item id (the
+/// manifest keys them by the remote item, not the sharedWithMe id).
+#[tauri::command]
+pub async fn local_path_for_item(
+    app: tauri::AppHandle,
+    item_id: String,
+) -> Result<Option<String>, String> {
+    let conn = crate::manifest::open_manifest_db(&app)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT local_path FROM manifest
+             WHERE item_id = ?1 AND kind = 'file' LIMIT 1",
+        )
+        .map_err(|e| e.to_string())?;
+    let path: Option<String> = stmt
+        .query_row([&item_id], |r| r.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other.to_string()),
+        })?;
+    // A row is not proof the copy is on disk (a pending restore, an
+    // excluded item mid-cleanup) — only an existing file counts.
+    match path {
+        Some(p) if std::path::Path::new(&p).exists() => Ok(Some(p)),
+        _ => Ok(None),
+    }
 }
