@@ -34,6 +34,7 @@ pub fn reset_graph_base() {
 pub(crate) static GRAPH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+#[allow(dead_code)] // the guard holds the mutex by existing
 pub struct GraphBaseGuard(std::sync::MutexGuard<'static, ()>);
 
 #[cfg(test)]
@@ -286,11 +287,14 @@ pub async fn download_to_file(
     expected_size: u64,
     running: &AtomicBool,
     force: bool,
-) -> Result<bool, String> {
+    expected_hash: Option<&str>,
+) -> Result<(bool, String), String> {
     if !force && expected_size > 0 {
         if let Ok(meta) = tokio::fs::metadata(dest).await {
             if meta.len() == expected_size {
-                return Ok(false); // already downloaded
+                // Already downloaded (content verified at that time).
+                let hash = crate::hash::local_hash(dest)?;
+                return Ok((false, hash));
             }
         }
     }
@@ -306,30 +310,70 @@ pub async fn download_to_file(
     if !resp.status().is_success() {
         return Err(format!("download {url} -> {}", resp.status()));
     }
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| format!("create {dest:?} failed: {e}"))?;
-    let mut resp = resp;
-    let idle = std::time::Duration::from_secs(60);
-    loop {
-        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
-            Ok(chunk) => chunk.map_err(|e| format!("read failed: {e}"))?,
-            Err(_) => {
-                return Err(format!("download stalled: no data for 60s ({dest:?})"));
-            }
-        };
-        let Some(chunk) = chunk else {
-            break; // EOF — complete
-        };
-        if !running.load(Ordering::Relaxed) {
-            return Err(CANCELLED.to_string());
-        }
-        file.write_all(&chunk)
+    // ATOMIC download (req. safety-3): stream into a sibling temp file
+    // and only touch the target after the content is verified. A cancel
+    // or crash mid-download can therefore never leave a partial copy in
+    // the sync folder (it would later masquerade as a user edit and be
+    // "preserved" as a bogus backup).
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let file_name = dest
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let temp = dest.with_file_name(format!(
+        "{file_name}.download-{}-{}.part",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = async {
+        let mut file = tokio::fs::File::create(&temp)
             .await
-            .map_err(|e| format!("write failed: {e}"))?;
+            .map_err(|e| format!("create {temp:?} failed: {e}"))?;
+        let mut resp = resp;
+        let idle = std::time::Duration::from_secs(60);
+        loop {
+            let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+                Ok(chunk) => chunk.map_err(|e| format!("read failed: {e}"))?,
+                Err(_) => {
+                    return Err(format!("download stalled: no data for 60s ({dest:?})"));
+                }
+            };
+            let Some(chunk) = chunk else {
+                break; // EOF — complete
+            };
+            if !running.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_string());
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("write failed: {e}"))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("flush failed: {e}"))?;
+        drop(file);
+        // Verify BEFORE the target is touched: a mismatched download is
+        // deleted with the temp — the old local copy (if any) survives.
+        let hash = crate::hash::local_hash(&temp)?;
+        if let Some(expected) = expected_hash {
+            if expected != hash.as_str() {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(format!(
+                    "download verification failed for {}: local {hash} != remote {expected}",
+                    dest.display()
+                ));
+            }
+        }
+        tokio::fs::rename(&temp, dest)
+            .await
+            .map_err(|e| format!("rename {temp:?} -> {dest:?} failed: {e}"))?;
+        Ok(hash)
     }
-    file.flush()
-        .await
-        .map_err(|e| format!("flush failed: {e}"))?;
-    Ok(true)
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    let hash = result?;
+    Ok((true, hash))
 }

@@ -1,172 +1,116 @@
-# Change Plan: Scan Plan with Percent (progress during scanning, 100 % = all files scanned)
+# Change Plan: Data Safety Revision (local edits, server copies, accidental deletions)
 
-Source request: user — *"создай план сканирования где максимум — это
-просканированы все файлы, и показывать проценты так же в процессе
-сканирования"*.
+Status: APPLIED — all five items implemented, 6 new tests, 61/61 green.
 
-Scope: `application/src-tauri/src/engine` (`analyze.rs`, `mod.rs`) +
-tests. No frontend changes (the status bar already renders a numeric
-percent for any non-idle phase). No new dependencies.
-Status legend: ✅ already in place · ⚠️ partial · ❌ missing
+Source request: user — *"проанализируй алгоритм синхронизации с точки
+зрения сохранности локальных изменений … и сохранности файлов на
+сервере, защите от случайных удалений"* → analysis done; user approved
+applying ALL proposals.
 
-## 1. Current State Analysis
+Scope: `application/src-tauri/src/engine/*`, `manifest.rs`,
+`components/graph.rs`, `commands.rs` + `engine/tests.rs`. No frontend
+changes. No new dependencies.
 
-| Phase | Progress today | Why |
-|---|---|---|
-| Executor (downloads/uploads/removals) | ✅ percent | pool total known at start, done counted per task |
-| Remote scan — delta pass (stored link) | ❌ indeterminate | changed items are fetched THEN processed — the total is known after fetch but never published |
-| Remote scan — first run / weekly walk | ❌ indeterminate | the recursive children-walk enumerates as it goes — no total exists |
-| Remote scan — delta seed after a walk | ❌ indeterminate | the initial delta listing (whole drive, minutes) is fetched silently |
-| Shared roots | ❌ indeterminate | same: walk + silent delta seed (a 7k-tree listing took ~3.5 min) |
-| Shared-list entry processing | ❌ indeterminate | the merged list (894 entries) is fetched first — total known, never published |
-| Local tree analyze | ❌ indeterminate | readdir + processing interleaved — no total |
+## 1. Verified safety properties (kept as-is)
 
-Key insight: the children-walk cannot ever know its total. But the
-**delta API without a stored link returns the entire drive recursively**
-in a paged listing — the perfect enumeration source with a **known
-total**. Today that listing is only used to *seed* the link after a walk;
-the plan makes it the primary enumeration.
+- Conflict flow backs local edits up (`<name>.<host>.<ts>.<ext>`);
+  modified copies are never uploaded or deleted.
+- Server deletion happens ONLY via tombstones/sweep, and only when the
+  remote copy still matches the last synced version (hash-first check);
+  a changed remote copy is restored instead.
+- Transfers verified by QuickXorHash; unverified content is never
+  marked synced. Task revalidation by hash prevents re-transfers.
+- "Manifest row dropped before the file" invariant + folder-scope guard
+  shield the server from the engine's own cleanups.
 
-## 2. Design
+## 2. Gaps found (each = one work item)
 
-### 2.1 Delta-first enumeration (the scan plan)
+### S1. Resurrected-content deletion (data loss, both sides)
+User deletes a file/folder and re-creates content under the same name
+before the next pass. `process_tombstones` deletes the unchanged server
+item AND blindly removes the "resurrected" local copy — the new user
+content is destroyed on both sides. Files: `tombstones.rs:125-133`;
+folders additionally `cleanup.rs:114` (via RemoveLocal).
 
-- **my-files full scan** = `fetch_delta(None, delta_start_url)` — fetch
-  ALL pages first (`total = items.len()`), then process each item through
-  the existing decision path → percent = processed / total. The deltaLink
-  is stored at the end (the old "seed"). 100 % = **all files scanned**.
-- **Shared roots** — same per root: the initial delta listing of the root
-  becomes the enumeration (replaces walk-then-seed); total known,
-  percent shown.
-- **The recursive `analyze_children` walk** stays ONLY as the fallback:
-  delta HTTP 410 (expired link), transient failures, or any path-resolution
-  error → walk (indeterminate bar, labeled "Scanning <folder>") → after a
-  successful fallback walk the delta link is cleared and re-seeded next
-  pass.
-- Exclusion handling, folder-row creation, local `create_dir_all`,
-  conflict decisions — all already live in the delta path
-  (`analyze_delta_root`); nothing new to port.
-- Weekly integrity walk → also delta-first (the stored link's delta
-  listing covers everything changed; for full drift self-heal the walk
-  fallback stays available via the weekly counter).
+**Fix:** hash-check the local copy before resolving a tombstone.
+File: hash == baseline (`prev_hash`, fallback `local_hash`) → old synced
+copy (engine race / trash restore) → current behavior (remote delete +
+local cleanup). Hash differs → NEW user content → drop the tombstone,
+keep the row and the copy; the upload analysis syncs it up (protected
+by S2). Hash fails → keep the tombstone, retry next pass.
+Folder: a directory present at the tombstone path → drop the tombstone
+and let analyze/sweep reconcile (never `remove_dir` blind).
 
-### 2.2 Two-phase local analyze
+### S2. Upload "replace" without conflict revalidation (server edit lost)
+The decision to upload was made during analyze; by execution time the
+server copy may have changed (another device, throttled delta window).
+`upload_via_session` uses `conflictBehavior: "replace"` — the server
+edit is silently overwritten (recoverable only via OneDrive version
+history). File: `executor.rs` `run_upload_task`.
 
-`analyze_local_tree` currently interleaves readdir and processing. Split:
+**Fix:** preflight GET of the item before the upload session:
+- row known → compare with the baseline (`remote_item_changed`);
+- no row (adopted 409 placeholder) → any existing content counts;
+- diverged → download the CURRENT server content to a backup
+  `<name>.server.<ts>.<ext>` (matched by `is_modified_copy`, never
+  re-uploaded), emit `sync-conflict`, THEN upload the local version.
+- meta fetch fails (not 404) → fail-closed: keep the task, retry next
+  pass — never overwrite what cannot be verified. 404 → nothing on the
+  server to protect.
 
-1. **Collect**: walk the directory tree collecting entries (stat-only,
-   fast) → `total = entries.len()`;
-2. **Process**: cheap check → hash (on demand) → enqueue/heal →
-   percent = processed / total.
+### S3. Downloads write in place (corrupt copy can masquerade as an edit)
+`download_to_file` truncates the target and streams into it; a cancel/
+crash mid-download leaves a partial file that later classifies as
+`Modified` and is preserved as a bogus backup. File:
+`components/graph.rs`.
 
-Cost: one extra directory iteration (stats only) — negligible; the hash
-cache still prevents re-hashing unchanged files.
+**Fix:** stream into `<name>.download-<pid>-<n>.part` inside the target
+directory, verify the QuickXorHash against the server hash BEFORE the
+target is touched, then atomic `rename`. Verification failure deletes
+the temp and leaves the old local copy intact. `analyze_local_tree`
+skips `*.part` (in-flight temporaries are never uploaded).
 
-### 2.3 Scan counters + events
+### S4. Renames are delete+re-upload (history loss, 2× traffic)
+The watcher records only Remove events: a rename propagates as a server
+DELETE of the old name plus a fresh UPLOAD (OneDrive version history
+lost; failure window with the file nowhere). Files: `engine/mod.rs`
+(watcher), new `process_renames`.
 
-`PassProgress` gains scan fields (same event, same throttle gate):
+**Fix:** record `Modify(Name)` pairs (old→new) in an engine-level
+renames map. A pass step BEFORE tombstones: when the manifest knows the
+old row (and no different row occupies the new path, same parent dir)
+→ server-side rename (`PATCH {"name"}`), rewrite the row(s)
+(subtree for folders), drop the tombstone recorded for the old path.
+Unknown pairs → existing flows unchanged. Cross-dir moves stay
+delete+re-upload (documented limitation).
 
-```rust
-scan_total: AtomicU64,   // items in the current scan
-scan_done:  AtomicU64,   // items processed
-```
+### S5. Deletion decisions based on size+mtime only
+`remove_unchecked_file` (Matches → delete) can remove an in-place edit
+that preserved size+mtime. File: `cleanup.rs`.
 
-- `begin_scan(total)` / `scan_finish_one()` / `scan_done_f()`;
-- `emit(app, "analyze", None)` during a scan now computes the percent
-  from the scan counters (numeric!); when no scan is running → null
-  (indeterminate) as today;
-- the throttle gate (≥150 ms, shared across threads) already exists;
-- phase stays `"analyze"` — the status text ("Scanning <folder>") keeps
-  disambiguating; the frontend needs **no changes** (a numeric percent in
-  a non-idle phase already renders the determinate bar + label);
-- phases chain honestly within one pass: `analyze` scan 0→100 % →
-  `transfer` 0→100 % → idle. A long pass may contain several scans
-  (my-files, shared list, shared roots, local trees) — each restarts the
-  bar at 0 with its own total; the status text says which one.
+**Fix:** before deleting a "Matches" copy, verify by QuickXorHash
+(cache makes this free for unchanged files); a mismatch takes the
+Modified flow (backup rename) instead of deletion.
 
-### 2.4 Shared-list processing
+## 3. Tests (engine/tests.rs / mock_graph.rs)
 
-`build_shared_list` returns the full list → `total = list.len()` → per
-entry `scan_finish_one()` → percent during the (potentially network-bound)
-entry loop. The cold rebuild itself (Graph pages) stays indeterminate
-("shared folders list" label).
+1. `tombstone_resurrected_content_is_uploaded_not_deleted` — new
+   content under a deleted name: server copy survives, local copy
+   survives, upload task enqueued.
+2. `tombstone_identical_resurrected_copy_is_cleaned` — baseline-equal
+   copy: server delete + local cleanup (old behavior preserved).
+3. `upload_snapshots_diverged_server_copy` — server changed since
+   baseline: upload completes AND `<name>.server.<ts>` backup exists
+   with the server bytes.
+4. `failed_verification_leaves_old_local_copy` — wrong server bytes:
+   download fails, destination still holds the old content, no
+   manifest update.
+5. `local_rename_moves_server_item` — rename recorded → PATCH sent,
+   rows rewritten, no upload/delete of the file.
+6. `matches_with_diverged_content_is_backed_up_not_deleted` — S5.
 
-## 3. Implementation Steps
+## 4. Out of scope (recorded for later)
 
-### Phase A — scan counters
-
-1. **A1** `engine/mod.rs`: `PassProgress` scan fields +
-   `begin_scan/scan_finish_one/scan_percent`; the emit path prefers scan
-   percent while a scan is active; `end_scan()`.
-2. **A2** `analyze.rs`: `emit_scanning` gains the counter tick (replaces
-   the bare event for counted scans); phase-level `emit_scan_phase` stays
-   for uncounted phases.
-
-### Phase B — delta-first enumeration
-
-1. **B1** `analyze_delta_root` refactored: `link: Option<String>`
-   parameter — None = initial enumeration (fetch first, publish total,
-   process with percent, store link); Some = incremental delta (same).
-   Both paths share the item-processing loop with percent.
-2. **B2** `analyze_remote_me`: no stored link → B1 initial enumeration
-   (replaces "full walk + seed"); stored link → incremental delta;
-   weekly-walk counter forces B1-enumeration too; walk only on failure.
-3. **B3** `analyze_shared_folder`: same — initial delta listing as the
-   enumeration per root (kills the silent 3.5-min seed); walk fallback.
-4. **B4** The walk (`analyze_children`) keeps its scan events but stays
-   indeterminate (fallback-only).
-
-### Phase C — counted local + shared-list scans
-
-1. **C1** `analyze_local_tree` two-phase (collect → process with
-   percent).
-2. **C2** `analyze_view` shared-entry loop with percent.
-3. **C3** Tests:
-   - scan counters: `begin_scan(3)` + 3×`scan_finish_one` → percent 33/66/100,
-     reset between scans;
-   - delta-first first-run: mock Graph — the initial delta listing
-     enqueues the same decisions the walk did (rows + downloads), and the
-     bar's total matches the listing size;
-   - fallback: delta failure → walk still completes the pass;
-   - local two-phase: every entry processed exactly once, percent ends at
-     100.
-4. **C4** Manual matrix: first sync on the real tenant (scan percent
-   during the initial listing), a no-change pass (fast scan, no
-   regressions), a big shared root (no more silent 3.5-min phases).
-
-## 4. Invariants Checklist
-
-- [ ] 100 % of a scan means **every enumerated file/folder was processed**
-      — the total is the real listing size, never an estimate.
-- [ ] Scans are countable ONLY where the total is known (delta listings,
-      collected local entries, the shared list); everything else stays
-      indeterminate — the number never lies.
-- [ ] The walk remains the fallback and produces the same decisions as
-      the delta enumeration (same decision path, same exclusion filters).
-- [ ] Delta links are still stored after a successful enumeration — the
-      next pass is incremental.
-- [ ] Event contract unchanged (`sync-progress-percent`, phase
-      `"analyze"`/`"transfer"`/`"idle"`); the frontend renders the new
-      numeric percent without changes.
-- [ ] Scan events stay throttled (≥150 ms) — a 9k-item scan emits ~60
-      events, not 9k.
-- [ ] Cancellation: every scan loop keeps its `ctx.cancelled()` checks.
-- [ ] All prior safety invariants (verified baselines, row-drop-before-
-      delete, exclusion enforcement) are untouched — the enumeration only
-      changes WHERE items come from, not how they are decided.
-
-## 5. Rollout Order & Estimate
-
-1. **Phase A** (scan counters) — foundation, testable alone.
-2. **Phase B** (delta-first enumeration) — the core change; the mock
-   scenario suite (53 tests) guards the decision-path equivalence.
-3. **Phase C** (counted local + shared scans, tests).
-
-Touch estimate: `engine/mod.rs` (~50), `engine/analyze.rs` (~180),
-tests (~120). No new dependencies, no frontend changes.
-
-## 6. Deferred (record)
-
-- **Per-file sync status** (the "why is THIS file not syncing" click-through
-  plan from the previous revision) — dropped for now; revisit if the
-  status-bar progress is not enough for diagnostics.
+- Cross-directory moves (server-side move with parentReference patch).
+- Empty-file verification baseline (0-byte rows re-probe meta each
+  pass — harmless).

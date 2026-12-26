@@ -331,6 +331,68 @@ pub(crate) async fn run_upload_task<R: tauri::Runtime>(
         }
     };
 
+    // Conflict revalidation (req. safety-2): the decision to upload was
+    // made during analyze — the server copy may have changed since
+    // (another device, throttled delta window). Never overwrite
+    // unverified server content: snapshot the CURRENT server version to
+    // a marked backup before the replace upload.
+    let baseline_row = manifest_by_item_key(&conn, &task.file_key);
+    match crate::graph::graph_request_item(&drive_ref.item_url(&item_id), &token).await {
+        Ok(server_meta) => {
+            let diverged = match &baseline_row {
+                Some(r) => crate::manifest::remote_item_changed(r, &server_meta),
+                None => true, // adopted placeholder — content is unknown
+            };
+            if diverged {
+                let server_size = server_meta
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+                let base =
+                    conflict_backup_name(&file_name, "server", &ts);
+                let (stem, ext) = match base.rsplit_once('.') {
+                    Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+                    _ => (base.clone(), String::new()),
+                };
+                let mut backup = local_path.with_file_name(&base);
+                let mut counter = 1u32;
+                while tokio::fs::metadata(&backup).await.is_ok() {
+                    backup = local_path.with_file_name(format!("{stem}.{counter}{ext}"));
+                    counter += 1;
+                }
+                let server_hash = remote_hash(&server_meta).map(str::to_string);
+                download_to_file(
+                    &drive_ref.content_url(&item_id),
+                    &token,
+                    &backup,
+                    server_size,
+                    &running,
+                    true,
+                    server_hash.as_deref(),
+                )
+                .await
+                .map_err(|e| format!("conflict snapshot {file_name}: {e}"))?;
+                warn!(
+                    "upload: server copy of {rel_path} changed since baseline — snapshot: {}",
+                    backup.display()
+                );
+                let _ = app.emit(
+                    "sync-conflict",
+                    json!({
+                        "file": rel_path,
+                        "backup": backup.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+                    }),
+                );
+            }
+        }
+        Err(e) if e.contains("404") => {} // item gone remotely — nothing to protect
+        Err(e) => {
+            // Fail-closed: never overwrite content we could not verify.
+            return Err(format!("upload preflight {file_name}: {e}"));
+        }
+    }
+
     let (up_etag, up_ctag, remote_hash) = if size_now > 0 {
         let (e, c, h) = upload_via_session(
             &running,
@@ -714,8 +776,12 @@ pub(crate) async fn run_download_batch<R: tauri::Runtime>(
                 json!({ "dir": "down", "file": job.label }),
             );
             let outcome = (|| async {
-                download_to_file(
+                // download_to_file verifies the content AGAINST THE
+                // SERVER HASH before the target is touched (req. safety-
+                // 3) and returns the verified hash for the manifest.
+                let (_downloaded, local_hash) = download_to_file(
                     &job.url, &token, &job.target, job.size, &running, job.force,
+                    job.remote_hash.as_deref(),
                 )
                 .await?;
                 let mtime = tokio::fs::metadata(&job.target)
@@ -723,19 +789,6 @@ pub(crate) async fn run_download_batch<R: tauri::Runtime>(
                     .ok()
                     .and_then(|m| mtime_ms_of(&m))
                     .unwrap_or(0);
-                // Post-transfer verification (req. parity-4): recompute
-                // the QuickXorHash of the downloaded file and compare it
-                // with the server-side hash. A mismatched file is never
-                // marked synced — the task retries.
-                let local_hash = crate::hash::local_hash(&job.target)?;
-                if let Some(expected) = &job.remote_hash {
-                    if expected != &local_hash {
-                        return Err(format!(
-                            "download verification failed for {}: local {local_hash} != remote {expected}",
-                            job.label
-                        ));
-                    }
-                }
                 manifest_upsert_file(
                     &conn,
                     &ManifestRow {

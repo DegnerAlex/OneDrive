@@ -3,8 +3,13 @@
 use super::testkit::*;
 use super::*;
 use crate::manifest::open_in_memory_manifest;
+use crate::task::pool_all;
 use crate::task::pool_count;
 use serde_json::json;
+use crate::components::graph::set_graph_base_for_test;
+use crate::engine::mock_graph::{content_mock, file_meta};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The user unchecks a row in the "My files" view → its id lands in
 /// the excluded list → the next download pass calls `delete_synced`
@@ -931,4 +936,399 @@ async fn progress_percent_math() {
     assert_eq!(env.pass_progress.percent(), None, "total 0 → no percent");
     env.pass_progress.set_total(5);
     assert_eq!(env.pass_progress.percent(), Some(0), "queued → 0 %");
+}
+
+
+// ---------------------------------------------------------------------------
+// Data Safety Revision (req. safety-1..5)
+// ---------------------------------------------------------------------------
+
+/// S1: the user deleted a file and re-created DIFFERENT content under
+/// the same name before the pass. The tombstone must NOT delete the
+/// server copy and must NOT destroy the new content — the upload
+/// analysis picks it up as a local change.
+#[tokio::test]
+async fn tombstone_resurrected_content_is_uploaded_not_deleted() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let old_hash = crate::hash::quickxor_b64(b"server original");
+    // DELETE must never be reached: mount it failing so any call would
+    // re-queue the tombstone and fail the emptiness assertion below.
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("resurrect-new");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let target = dir.join("note.txt");
+    std::fs::write(&target, b"new user content").unwrap();
+    let row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "note.txt".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 14,
+        local_mtime_ms: mtime_ms_of(&std::fs::metadata(&target).unwrap()).unwrap(),
+        local_path: target.to_string_lossy().to_string(),
+        local_hash: Some(old_hash.clone()),
+        prev_hash: Some(old_hash.clone()),
+        remote_hash: Some(old_hash.clone()),
+    };
+    manifest_upsert_file(&conn, &row);
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(target.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_tombstones(&mut ctx).await.unwrap();
+    // The upload analysis then treats the copy as a local change.
+    analyze_local_tree(&mut ctx, &DriveRef::Me, "root", &dir, "", "my-files")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"new user content",
+        "the re-created content must survive"
+    );
+    assert!(
+        manifest_by_item_key(&conn, "f1").is_some(),
+        "the row must stay (the item is still being synced)"
+    );
+    assert!(
+        env.tombstones.lock().unwrap().is_empty(),
+        "the tombstone was consumed without a server deletion"
+    );
+    assert!(
+        !pool_all(&conn).is_empty(),
+        "the new content must be queued for upload"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// S1 (old behavior preserved): a baseline-equal "resurrected" copy —
+/// the deletion intent stands: server delete + local cleanup.
+#[tokio::test]
+async fn tombstone_identical_resurrected_copy_is_cleaned() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let old_hash = crate::hash::quickxor_b64(b"server original");
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("resurrect-old");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The local copy is the same content that was last synced.
+    let target = dir.join("note.txt");
+    std::fs::write(&target, b"server original").unwrap();
+    let mut row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "note.txt".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 14,
+        local_mtime_ms: mtime_ms_of(&std::fs::metadata(&target).unwrap()).unwrap(),
+        local_path: target.to_string_lossy().to_string(),
+        local_hash: Some(old_hash.clone()),
+        prev_hash: Some(old_hash.clone()),
+        remote_hash: Some(old_hash.clone()),
+    };
+    // The file's mtime differs from the recorded one? No — same file.
+    row.local_mtime_ms = mtime_ms_of(&std::fs::metadata(&target).unwrap()).unwrap();
+    manifest_upsert_file(&conn, &row);
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(target.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_tombstones(&mut ctx).await.unwrap();
+
+    assert!(
+        !target.exists(),
+        "the identical copy was part of the deletion intent"
+    );
+    assert!(manifest_by_item_key(&conn, "f1").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// S2: the server copy changed since the manifest baseline while an
+/// upload was queued. The upload completes, AND the diverged server
+/// version is first snapshotted to a marked backup file.
+#[tokio::test]
+async fn upload_snapshots_diverged_server_copy() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let baseline_hash = crate::hash::quickxor_b64(b"baseline version");
+    let server_hash = crate::hash::quickxor_b64(b"server changed version");
+    let local_hash = crate::hash::quickxor_b64(b"local new content");
+    let server_meta = file_meta("f1", "doc.txt", 21, "e2", &server_hash);
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(server_meta))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"server changed version".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/f1/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uploadUrl": format!("{}/upload-session", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload-session"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "eTag": "e3",
+            "cTag": "c-e3",
+            "file": { "hashes": { "quickXorHash": local_hash } }
+        })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let env = test_env("upload-snapshot");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let target = dir.join("doc.txt");
+    std::fs::write(&target, b"local new content").unwrap();
+    manifest_upsert_file(
+        &conn,
+        &ManifestRow {
+            item_key: "f1".into(),
+            view: "my-files".into(),
+            rel_path: "doc.txt".into(),
+            item_id: "f1".into(),
+            drive_ref: "me".into(),
+            kind: "file".into(),
+            etag: Some("e1".into()),
+            ctag: Some("c-e1".into()),
+            size: 16,
+            local_mtime_ms: mtime_ms_of(&std::fs::metadata(&target).unwrap()).unwrap(),
+            local_path: target.to_string_lossy().to_string(),
+            local_hash: Some(baseline_hash.clone()),
+            prev_hash: Some(baseline_hash.clone()),
+            remote_hash: Some(baseline_hash.clone()),
+        },
+    );
+
+    let task = SyncTask::new(
+        "f1".to_string(),
+        TaskKind::UploadFile,
+        json!({
+            "view": "my-files",
+            "drive_tag": "me",
+            "rel_path": "doc.txt",
+            "local_path": target.to_string_lossy(),
+            "parent_rel": "",
+            "rel_root": "",
+            "root_item_id": "root",
+            "file_name": "doc.txt",
+            "size": 16,
+            "mtime_ms": 0,
+            "item_id": "f1",
+        }),
+        "local-changed",
+    );
+
+    run_upload_task(
+        "fake-token".to_string(),
+        conn.clone(),
+        env.running.clone(),
+        app.handle().clone(),
+        task,
+    )
+    .await
+    .unwrap();
+
+    // The diverged server version is preserved locally.
+    let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy() != "doc.txt")
+        .collect();
+    assert_eq!(backups.len(), 1, "one server snapshot backup: {backups:?}");
+    assert_eq!(
+        std::fs::read(&backups[0]).unwrap(),
+        b"server changed version"
+    );
+    assert!(
+        backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".server."),
+        "the backup is recognizably a server-snapshot copy"
+    );
+    // The upload completed and updated the baseline.
+    let row = manifest_by_item_key(&conn, "f1").unwrap();
+    assert_eq!(row.prev_hash.as_deref(), Some(local_hash.as_str()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// S4: a local rename propagates as a server-side rename — the row is
+/// rewritten, no upload/delete task is created, the tombstone left by
+/// the watcher's Remove event is dropped.
+#[tokio::test]
+async fn local_rename_moves_server_item() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "f1" })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("rename");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The file now lives under the new name only.
+    let old = dir.join("old-name.txt");
+    let new = dir.join("new-name.txt");
+    std::fs::write(&new, b"same content").unwrap();
+    let row = synced_file_row("my-files", "f1", "old-name.txt", &new);
+    let mut row = ManifestRow { ..row };
+    row.rel_path = "old-name.txt".into();
+    row.local_path = old.to_string_lossy().to_string();
+    manifest_upsert_file(&conn, &row);
+
+    env.renames.lock().unwrap().insert(
+        old.to_string_lossy().to_string(),
+        new.to_string_lossy().to_string(),
+    );
+    // The watcher also recorded the Remove event of the old path.
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(old.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_renames(&mut ctx).await.unwrap();
+
+    let row = manifest_by_item_key(&conn, "f1").unwrap();
+    assert_eq!(row.local_path, new.to_string_lossy());
+    assert_eq!(row.rel_path, "new-name.txt");
+    assert!(
+        manifest_by_local_path(&conn, &old).is_none(),
+        "the old path no longer owns the row"
+    );
+    assert!(
+        env.tombstones.lock().unwrap().is_empty(),
+        "the Remove event was the rename, not a deletion"
+    );
+    assert!(
+        pool_all(&conn).is_empty(),
+        "no re-upload of renamed content"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// S3: a download whose content fails hash verification must leave the
+/// previous local copy intact (no partial overwrite, no .part leftovers).
+#[tokio::test]
+async fn failed_verification_leaves_old_local_copy() {
+    let server = MockServer::start().await;
+    content_mock(&server, "f1", b"corrupt bytes on the wire").await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let dir = temp_dir("verify-fail");
+    let dest = dir.join("file.txt");
+    std::fs::write(&dest, b"good old local copy").unwrap();
+
+    let expected = crate::hash::quickxor_b64(b"expected server content");
+    let result = crate::components::graph::download_to_file(
+        &format!("{}/me/drive/items/f1/content", server.uri()),
+        "fake-token",
+        &dest,
+        0,
+        &AtomicBool::new(true),
+        true,
+        Some(expected.as_str()),
+    )
+    .await;
+
+    assert!(result.is_err(), "verification must fail");
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        b"good old local copy",
+        "the old copy must survive a failed download"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(leftovers, vec!["file.txt"], "no .part leftovers");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// S5: a "Matches" copy (size + mtime equal) whose CONTENT diverged
+/// from the baseline is backed up, not deleted.
+#[tokio::test]
+async fn matches_with_diverged_content_is_backed_up_not_deleted() {
+    let _graph_guard = crate::components::graph::set_graph_base_for_test("http://127.0.0.1:1");
+    let conn = Arc::new(StdMutex::new(open_in_memory_manifest()));
+    let dir = temp_dir("matches-diverged");
+    let target = dir.join("file.txt");
+
+    // Same length, different content — the edit preserved size+mtime.
+    std::fs::write(&target, b"edited-10x").unwrap();
+    let baseline_hash = crate::hash::quickxor_b64(b"baselin-10x");
+    let mut row = synced_file_row("my-files", "f1", "file.txt", &target);
+    row.local_hash = Some(baseline_hash.clone());
+    row.prev_hash = Some(baseline_hash.clone());
+    manifest_upsert_file(&conn, &row);
+    assert!(
+        matches!(
+            crate::manifest::local_state(&conn, &target, "f1"),
+            LocalFileState::Matches
+        ),
+        "size+mtime equal — the legacy classification says Matches"
+    );
+
+    remove_unchecked_file(&conn, &target, Some("f1"), None)
+        .await
+        .unwrap();
+
+    assert!(
+        !target.exists(),
+        "the original name is freed for the excluded item"
+    );
+    let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one backup: {backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"edited-10x");
+    assert!(manifest_by_item_key(&conn, "f1").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

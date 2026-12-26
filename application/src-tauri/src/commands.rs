@@ -67,6 +67,7 @@ pub async fn sync_start(
             engine.epoch.clone(),
             engine.tombstones.clone(),
             engine.shared_cache_arc(),
+            engine.renames.clone(),
         ),
         app,
         engine.running.clone(),

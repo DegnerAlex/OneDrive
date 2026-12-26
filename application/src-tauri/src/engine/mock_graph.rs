@@ -8,7 +8,7 @@
 use super::*;
 use crate::engine::testkit::{TestEnv, ctx_of, temp_dir, test_env};
 use crate::graph::set_graph_base_for_test;
-use crate::manifest::{history_for_item, open_in_memory_manifest, state_get};
+use crate::manifest::{history_for_item, state_get};
 use crate::task::pool_count;
 use serde_json::json;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn file_meta(id: &str, name: &str, size: u64, etag: &str, hash: &str) -> Value {
+pub(crate) fn file_meta(id: &str, name: &str, size: u64, etag: &str, hash: &str) -> Value {
     json!({
         "id": id,
         "name": name,
@@ -36,7 +36,7 @@ async fn children_mock(server: &MockServer, url_path: &str, items: Vec<Value>) {
         .await;
 }
 
-async fn content_mock(server: &MockServer, item_id: &str, body: &'static [u8]) {
+pub(crate) async fn content_mock(server: &MockServer, item_id: &str, body: &'static [u8]) {
     Mock::given(method("GET"))
         .and(path(format!("/me/drive/items/{item_id}/content")))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
@@ -761,6 +761,7 @@ async fn pending_tasks_execute_after_restart() {
         conn: conn.clone(),
         dir: dir.clone(),
         tombstones: Arc::new(StdMutex::new(HashMap::new())),
+        renames: Arc::new(StdMutex::new(HashMap::new())),
         excluded: Arc::new(StdMutex::new(Vec::new())),
         running: Arc::new(AtomicBool::new(true)),
         progress: Arc::new(AtomicU64::new(0)),

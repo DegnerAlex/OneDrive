@@ -493,6 +493,72 @@ pub fn manifest_update_local_meta(
     );
 }
 
+/// Rename a remote item (server-side rename, no delete+re-upload):
+/// the OneDrive version history survives. Same-directory names only.
+pub async fn rename_remote(
+    client: &reqwest::Client,
+    token: &str,
+    drive_ref: &crate::components::graph::DriveRef,
+    item_id: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let resp = crate::components::graph::send_with_backoff(
+        client
+            .patch(&drive_ref.item_url(item_id))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "name": new_name })),
+    )
+    .await
+    .map_err(|e| format!("remote rename failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("remote rename -> {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// All manifest rows at `local_path` itself or anywhere under it —
+/// used by the rename flow to rewrite prefixes of a subtree.
+pub fn manifest_rows_under(
+    conn: &StdMutex<Connection>,
+    local_path: &str,
+) -> Vec<ManifestRow> {
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+    let like = format!(
+        "{}!/%",
+        local_path.replace('!', "!!").replace('%', "!%").replace('_', "!")
+    );
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT {ROW_COLUMNS} FROM manifest \
+         WHERE local_path = ?1 OR local_path LIKE ?2 ESCAPE '!' ORDER BY local_path"
+    )) else {
+        return Vec::new();
+    };
+    let Ok(iter) = stmt.query_map(
+        rusqlite::params![local_path, like],
+        |r| {
+            Ok(ManifestRow {
+                item_key: r.get(0)?,
+                view: r.get(1)?,
+                rel_path: r.get(2)?,
+                item_id: r.get(3)?,
+                drive_ref: r.get(4)?,
+                kind: r.get(5)?,
+                etag: r.get(6)?,
+                ctag: r.get(7)?,
+                size: r.get(8)?,
+                local_mtime_ms: r.get(9)?,
+                local_path: r.get(10)?,
+                local_hash: r.get(11)?,
+                remote_hash: r.get(12)?,
+                prev_hash: r.get(13)?,
+            })
+        },
+    ) else {
+        return Vec::new();
+    };
+    iter.flatten().collect()
+}
+
 /// DELETE a remote item (folder deletes its children server-side).
 pub async fn delete_remote(
     client: &reqwest::Client,

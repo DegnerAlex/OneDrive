@@ -1014,6 +1014,11 @@ pub(crate) async fn analyze_local_tree<R: tauri::Runtime>(
         if is_modified_copy(&name) {
             continue;
         }
+        // In-flight download temporaries (req. safety-3) are never
+        // uploaded — they are not user content.
+        if name.ends_with(".part") {
+            continue;
+        }
         let Some(row) = manifest_by_local_path(ctx.conn, path) else {
             // New local file (never synced) — upload it.
             if pool_get(ctx.conn, &format!("path:{}", path.to_string_lossy())).is_some() {

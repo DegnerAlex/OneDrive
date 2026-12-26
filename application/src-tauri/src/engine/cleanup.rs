@@ -31,6 +31,22 @@ pub(crate) async fn remove_unchecked_file(
     // Row known -> authoritative verdict.
     match manifest::local_state(conn, target, item_id.unwrap_or("")) {
         LocalFileState::Matches => {
+            // Content check before deletion (req. safety-5): size+mtime
+            // can miss an in-place edit. The hash cache makes this free
+            // for unchanged files; a mismatch takes the Modified flow —
+            // the user's content is kept under a marked backup name.
+            if let Some(row) = manifest_by_item_key(conn, item_id.unwrap_or("")) {
+                if let Ok(hash) = crate::hash::local_hash(target) {
+                    let baseline = row.prev_hash.as_deref().or(row.local_hash.as_deref());
+                    if let Some(base) = baseline {
+                        if base != hash.as_str() {
+                            manifest_delete(conn, &row.item_key);
+                            rename_to_conflict_backup(target).await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             manifest_delete(conn, item_id.unwrap_or(""));
             return tokio::fs::remove_file(target)
                 .await

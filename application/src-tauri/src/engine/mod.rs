@@ -59,6 +59,8 @@ pub struct SyncEngine {
     pub token: Arc<StdMutex<String>>,
     /// Locally deleted paths awaiting remote deletion (tombstones).
     pub tombstones: Arc<StdMutex<HashMap<String, i64>>>,
+    /// Rename pairs recorded by the fs watcher: old path → new path.
+    pub renames: Arc<StdMutex<HashMap<String, String>>>,
     pub shared_cache: SharedListCache,
 }
 
@@ -88,6 +90,8 @@ pub struct SyncContext<'a, R: tauri::Runtime = tauri::Wry> {
     pub conn: &'a Arc<StdMutex<rusqlite::Connection>>,
     pub excluded: &'a Arc<StdMutex<Vec<String>>>,
     pub tombstones: &'a Arc<StdMutex<HashMap<String, i64>>>,
+    /// Watcher-recorded rename pairs (old path → new path).
+    pub renames: &'a Arc<StdMutex<HashMap<String, String>>>,
     pub shared_cache: &'a SharedListCache,
     pub running: &'a Arc<AtomicBool>,
     pub app: &'a AppHandle<R>,
@@ -388,6 +392,11 @@ async fn run_pass<R: tauri::Runtime>(
     dirs_snapshot: &SyncDirsConfig,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
+    // Renames FIRST: a watcher Remove event for the old path is part of
+    // a rename pair — it must be claimed before tombstone resolution
+    // would treat it as a user deletion.
+    process_renames(ctx).await?;
+    info!("pass: renames processed");
     if reconcile_exclusions(ctx).await {
         // Exclusion cleanup just removed rows/files from disk — refresh
         // the UI's listings and presence icons NOW, not after the whole
@@ -492,11 +501,12 @@ pub async fn run_engine(
         Arc<AtomicU64>,
         Arc<StdMutex<HashMap<String, i64>>>,
         Arc<AsyncMutex<Option<crate::shared_list::CachedSharedList>>>,
+        Arc<StdMutex<HashMap<String, String>>>,
     ),
     app: AppHandle,
     running: Arc<AtomicBool>,
 ) {
-    let (excluded, dirs, epoch, tombstones, shared_cache_arc) = engine_state;
+    let (excluded, dirs, epoch, tombstones, shared_cache_arc, renames) = engine_state;
     let shared_cache = SharedListCache(shared_cache_arc);
     let conn = match open_manifest_db(&app) {
         Ok(c) => Arc::new(StdMutex::new(c)),
@@ -571,16 +581,38 @@ pub async fn run_engine(
                     let wake_epoch = epoch.clone();
                     let wake_running = running.clone();
                     let wake_tomb = tombstones.clone();
+                    let wake_renames = renames.clone();
                     std::thread::spawn(move || {
                         // Channel closes when the watcher is dropped.
                         for res in rx {
                             if let Ok(event) = res {
-                                if matches!(event.kind, notify::EventKind::Remove(_)) {
-                                    let mut tombs =
-                                        wake_tomb.lock().unwrap_or_else(|p| p.into_inner());
-                                    for p in &event.paths {
-                                        tombs.insert(p.to_string_lossy().to_string(), now_ms());
+                                match event.kind {
+                                    notify::EventKind::Modify(
+                                        notify::event::ModifyKind::Name(_),
+                                    ) if event.paths.len() == 2 => {
+                                        // A rename pair: old → new. The
+                                        // engine turns it into a server-side
+                                        // rename instead of delete+re-upload.
+                                        let mut rn = wake_renames
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        rn.insert(
+                                            event.paths[0].to_string_lossy().to_string(),
+                                            event.paths[1].to_string_lossy().to_string(),
+                                        );
                                     }
+                                    notify::EventKind::Remove(_) => {
+                                        let mut tombs = wake_tomb
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        for p in &event.paths {
+                                            tombs.insert(
+                                                p.to_string_lossy().to_string(),
+                                                now_ms(),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 wake_epoch.fetch_add(1, Ordering::Relaxed);
                             }
@@ -611,6 +643,7 @@ pub async fn run_engine(
             conn: &conn,
             excluded: &excluded,
             tombstones: &tombstones,
+            renames: &renames,
             shared_cache: &shared_cache,
             running: &running,
             app: &app,
