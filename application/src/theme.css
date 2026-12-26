@@ -1,0 +1,465 @@
+/*
+ * KDE Plasma (Breeze) theme overrides for Bulma.
+ * Loaded after bulma.min.css — plain CSS on top of the compiled styles.
+ */
+
+:root {
+  --breeze-bg: #eff0f1;          /* window background */
+  --breeze-bg-alt: #fcfcfc;      /* view / input background */
+  --breeze-bg-hover: #e3e5e7;
+  --breeze-bg-pressed: #d8dcdf;
+  --breeze-text: #232629;
+  --breeze-text-dim: #6e7479;
+  --breeze-accent: #3daee9;      /* Breeze blue */
+  --breeze-accent-hover: #4cb4f0;
+  --breeze-accent-text: #1a5c85;
+  --breeze-accent-soft: #c8e5f5;
+  --breeze-border: #bdc3c7;
+  --breeze-row-alt: #f7f8f9;
+  --breeze-row-hover: #e9f5fd;
+  --breeze-danger: #da4453;
+  --breeze-warning: #f67400;
+}
+
+html,
+body,
+#root {
+  height: 100vh;
+  overflow: hidden;
+}
+
+html,
+body {
+  background: var(--breeze-bg);
+  color: var(--breeze-text);
+  font-family: "Noto Sans", "Open Sans", "Segoe UI", "Helvetica Neue", sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ------------------------------------------------------------------ */
+/* Breeze toolbar: breadcrumbs + actions on a subtle header band       */
+/* ------------------------------------------------------------------ */
+
+.breeze-toolbar {
+  background: linear-gradient(to bottom, #f3f4f5, #eceef0);
+  border: none;
+  border-radius: 3px;
+  /* No vertical padding: the 36px row starts flush at the panel top.
+     Right padding is zero so the Sync folder button's right edge lines
+     up with the Search button / file table below. */
+  padding: 0 0 0 0.5rem;
+}
+
+/* Everything in the toolbar sits on one baseline-aligned line */
+.breeze-toolbar > * {
+  flex-shrink: 0;
+}
+
+.breeze-toolbar .breeze-breadcrumb {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Toolbar row: fixed pixel height shared by buttons and breadcrumb text */
+.breeze-toolbar .button {
+  height: 36px;
+  font-size: 13px;
+}
+
+.breeze-breadcrumb a,
+.breeze-breadcrumb li + li::before {
+  height: 36px;
+  line-height: 36px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Buttons — flat, 1px border, small radius, no shadows               */
+/* ------------------------------------------------------------------ */
+
+.button {
+  background: linear-gradient(to bottom, #fcfcfc, #f0f0f0);
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--breeze-text);
+  font-weight: 400;
+  height: 2.2em;
+  text-transform: none;
+}
+
+.button:hover {
+  background: var(--breeze-bg-hover);
+  border-color: #a8b0b8;
+  color: var(--breeze-text);
+}
+
+.button:active,
+.button.is-focused {
+  background: var(--breeze-bg-pressed);
+  box-shadow: none;
+}
+
+.button:focus:not(:active) {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
+}
+
+.button[disabled] {
+  opacity: 0.5;
+}
+
+.button.is-primary {
+  background: var(--breeze-accent);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-primary:hover {
+  background: var(--breeze-accent-hover);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-light {
+  background: var(--breeze-bg-alt);
+  color: var(--breeze-text);
+}
+
+.button.is-info,
+.button.is-link {
+  background: var(--breeze-accent);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-danger {
+  background: var(--breeze-danger);
+  border-color: #c0393f;
+  color: #fff;
+}
+
+.button.is-white {
+  background: transparent;
+  border-color: transparent;
+}
+
+.button.is-white:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+/* Loading spinner inherits the button colors */
+.button.is-loading::after {
+  border-color: transparent transparent currentColor currentColor;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inputs                                                              */
+/* ------------------------------------------------------------------ */
+
+.input,
+.textarea,
+.select select {
+  background: var(--breeze-bg-alt);
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--breeze-text);
+  height: 2.2em;
+}
+
+.input:hover,
+.select select:hover {
+  border-color: #a8b0b8;
+}
+
+.input:focus,
+.input:focus:hover,
+.select select:focus {
+  border-color: var(--breeze-accent);
+  box-shadow: none;
+}
+
+.input::placeholder {
+  color: var(--breeze-text-dim);
+}
+
+/* ------------------------------------------------------------------ */
+/* Table — Dolphin-like view: plain header, subtle row separators      */
+/* ------------------------------------------------------------------ */
+
+.table {
+  color: var(--breeze-text);
+  width: 100%;
+}
+
+.table thead th {
+  background: #f3f4f5;
+  border-bottom: 1px solid var(--breeze-border);
+  color: var(--breeze-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  vertical-align: middle;
+}
+
+.table td {
+  border-bottom: 1px solid #e8eaec;
+}
+
+.table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.table tbody tr:hover {
+  background: var(--breeze-row-hover) !important;
+}
+
+.table tbody tr:nth-child(even) {
+  background: var(--breeze-row-alt);
+}
+
+.table tbody tr.is-selected {
+  background: var(--breeze-accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sidebar (Places panel): flat items, selection = Breeze blue         */
+/* ------------------------------------------------------------------ */
+
+.breeze-sidebar .button {
+  background: transparent;
+  border-color: transparent;
+  border-radius: 3px;
+  justify-content: center;
+}
+
+.breeze-sidebar .button:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+.breeze-sidebar .button.is-primary {
+  background: var(--breeze-accent);
+  color: #fff;
+}
+
+.breeze-sidebar .button.is-primary:hover {
+  background: var(--breeze-accent-hover);
+}
+
+/* ------------------------------------------------------------------ */
+/* Breadcrumbs — Dolphin-style location bar: chevrons, hover pill       */
+/* ------------------------------------------------------------------ */
+
+.breeze-breadcrumb {
+  display: flex;
+  align-items: center;
+  background: transparent;
+  font-size: 13px;
+  padding: 0;
+}
+
+.breeze-breadcrumb ul {
+  display: flex;
+  align-items: center;
+  border: none;
+  padding: 0;
+  margin: 0;
+  flex-wrap: nowrap;
+}
+
+.breeze-breadcrumb li {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  white-space: nowrap;
+}
+
+.breeze-breadcrumb li + li::before {
+  content: "›";
+  display: flex;
+  align-items: center;
+  height: 100%;
+  color: var(--breeze-text-dim);
+  padding: 0 0.35rem;
+}
+
+.breeze-breadcrumb a {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  background: transparent;
+  color: var(--breeze-text);
+  padding: 0 0.45rem;
+  border-radius: 3px;
+  text-decoration: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.breeze-breadcrumb a:hover {
+  background: var(--breeze-accent-soft);
+  color: var(--breeze-accent-text);
+}
+
+.breeze-breadcrumb li.is-active a {
+  color: var(--breeze-text);
+  font-weight: 600;
+}
+
+.breeze-breadcrumb li.is-active a:hover {
+  background: transparent;
+  color: var(--breeze-text);
+}
+
+/* Hard guarantee: vertical centering through the whole breadcrumb panel
+   (overrides any Bulma flex-start / baseline leftovers). */
+.breeze-toolbar .breeze-breadcrumb,
+.breeze-breadcrumb,
+.breeze-breadcrumb ul {
+  height: 36px;
+  /* Bulma's :not(:last-child) block-spacing rule adds a large
+     margin-bottom that offsets the breadcrumb inside the toolbar. */
+  margin-bottom: 0 !important;
+}
+
+.breeze-toolbar,
+.breeze-breadcrumb,
+.breeze-breadcrumb ul,
+.breeze-breadcrumb li,
+.breeze-breadcrumb a {
+  align-items: center !important;
+}
+
+.breeze-toolbar .breeze-breadcrumb,
+.breeze-toolbar .button {
+  align-self: center !important;
+  vertical-align: middle;
+}
+
+.breeze-breadcrumb .icon,
+.breeze-breadcrumb svg {
+  vertical-align: middle;
+}
+
+/* ------------------------------------------------------------------ */
+/* Notifications / Tags — framed, muted Breeze palette                 */
+/* ------------------------------------------------------------------ */
+
+.notification {
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  color: var(--breeze-text);
+}
+
+.notification.is-info {
+  background: var(--breeze-accent-soft);
+  border-color: var(--breeze-accent);
+}
+
+.notification.is-warning {
+  background: #fbe7cc;
+  border-color: var(--breeze-warning);
+}
+
+.notification.is-danger {
+  background: #f7dcdf;
+  border-color: var(--breeze-danger);
+}
+
+.notification.is-light {
+  background: var(--breeze-bg-alt);
+}
+
+.tag {
+  border-radius: 3px;
+}
+
+.tag.is-info {
+  background: var(--breeze-accent-soft);
+  color: var(--breeze-accent-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* User avatar — round, 1px Breeze border                              */
+/* ------------------------------------------------------------------ */
+
+.breeze-avatar {
+  width: 136px;
+  height: 136px;
+  border-radius: 50%;
+  border: 1px solid var(--breeze-border);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.breeze-avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--breeze-accent);
+  color: #fff;
+  font-weight: 600;
+  font-size: 56px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Headings                                                            */
+/* ------------------------------------------------------------------ */
+
+.title,
+.subtitle {
+  color: var(--breeze-text);
+  font-weight: 600;
+}
+
+/* When the window gets narrow, drop the Modified column instead of
+   wrapping the table rows. */
+@media (max-width: 820px) {
+  .hide-narrow {
+    display: none !important;
+  }
+}
+
+/* Joined sync-folder pair: hovering either button highlights both */
+.sync-folder-pair:hover .button {
+  background: var(--breeze-bg-hover, #e3e5e7);
+  border-color: #a8b0b8;
+}
+
+/* Focus ring of the choose button is shared with the clear button */
+.sync-folder-clear {
+  border: 1px solid transparent;
+}
+
+.sync-folder-pair:focus-within .button,
+.sync-folder-pair .button:focus {
+  border-color: var(--breeze-accent, #3daee9);
+  box-shadow: 0 0 0 0.125em rgba(61, 174, 233, 0.25);
+}
+
+/* ------------------------------------------------------------------ */
+/* Breeze scrollbars: thin, light thumb                                */
+/* ------------------------------------------------------------------ */
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c0c5ca;
+  border: 2px solid transparent;
+  border-radius: 5px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #9aa1a7;
+  background-clip: content-box;
+}

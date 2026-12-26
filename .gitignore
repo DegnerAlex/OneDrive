@@ -1,0 +1,20 @@
+# Dependencies / build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Local secrets & settings
+.env.local
+
+# Sync engine state (SQLite manifest, Tauri store)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Sync target folders — real user files, never commit these
+OneDrivePrivat/
+OneDriveShared/
+
+# Tauri store data
+.local/

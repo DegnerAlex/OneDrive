@@ -69,6 +69,8 @@ services:
       - cargo-registry:/root/.cargo/registry
     # AMD GPU (Cezanne) on the host: Vulkan via RADV + OpenCL via Mesa.
     # For ROCm/OpenCL compute, add docker-compose.amd.yaml on top of this file.
+    ports:
+      - "1420:1420"
     devices:
       - /dev/fuse:/dev/fuse
       - /dev/dri:/dev/dri
