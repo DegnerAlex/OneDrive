@@ -89,8 +89,12 @@ export function FileTable(props: FileTableProps & {
     limit,
   } = props;
 
-  const th = (key: SortKey, label: string) => (
-    <th style={{ cursor: "pointer", userSelect: "none" }} onClick={() => props.onSort(key)}>
+  const th = (key: SortKey, label: string, className?: string) => (
+    <th
+      className={className}
+      style={{ cursor: "pointer", userSelect: "none" }}
+      onClick={() => props.onSort(key)}
+    >
       {label}{" "}
       {props.sortBy === key &&
         (props.sortDir === "asc" ? <FaSortUp /> : <FaSortDown />)}
@@ -131,7 +135,9 @@ export function FileTable(props: FileTableProps & {
           <th title="Present in the local sync folder">Local</th>
           {th("name", "Name")}
           {th("size", "Size")}
-          {th("modified", "Modified")}
+          {/* Hidden together with the body cells (hide-narrow) so the
+              header never shows a column the rows dropped. */}
+          {th("modified", "Modified", "hide-narrow")}
         </tr>
       </thead>
     </Table>
