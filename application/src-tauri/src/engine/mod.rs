@@ -565,10 +565,10 @@ pub async fn run_engine(
         // the user picks the missing folders (settings change).
         let mut missing: Vec<&str> = Vec::new();
         if dirs_snapshot.my_files_dir.is_none() {
-            missing.push("Private files");
+            missing.push("My files");
         }
         if dirs_snapshot.shared_with_me_dir.is_none() {
-            missing.push("Shared files");
+            missing.push("Shared with me");
         }
         if !missing.is_empty() {
             let _ = app.emit(
