@@ -1,6 +1,7 @@
 //! Merged "Shared with me" list (sharedWithMe + insights) with a TTL cache.
 
-use crate::graph::{field_str, graph_paged, now_ms, GRAPH_BASE};
+use crate::graph::{graph_paged, now_ms, GRAPH_BASE};
+use log::info;
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -123,6 +124,7 @@ pub async fn build_shared_list(
     let mut items: Vec<Value> = Vec::new();
     let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    info!("shared list: fetching direct grants…");
     // Direct sharing grants.
     let direct_url = format!(
         "{GRAPH_BASE}/me/drive/sharedWithMe?$select=id,name,size,lastModifiedDateTime,folder,file,webUrl,remoteItem,eTag"
@@ -130,7 +132,9 @@ pub async fn build_shared_list(
     for item in graph_paged(&direct_url, token).await? {
         try_push(item, &mut items, &mut keys);
     }
+    info!("shared list: direct grants done ({} so far)", items.len());
 
+    info!("shared list: fetching insights…");
     // Teams/SharePoint insights.
     let insights_url = format!("{GRAPH_BASE}/me/insights/shared?$top=50");
     for insight in graph_paged(&insights_url, token).await? {
@@ -192,6 +196,7 @@ pub async fn build_shared_list(
         }
     }
 
+    info!("shared list: insights done ({} total)", items.len());
     items.sort_by(|a, b| {
         is_folder(a)
             .cmp(&is_folder(b))

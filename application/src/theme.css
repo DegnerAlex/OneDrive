@@ -439,6 +439,19 @@ body {
   box-shadow: 0 0 0 0.125em rgba(61, 174, 233, 0.25);
 }
 
+/* Name cell in the file table */
+.breeze-name-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.breeze-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ------------------------------------------------------------------ */
 /* Breeze scrollbars: thin, light thumb                                */
 /* ------------------------------------------------------------------ */
@@ -462,4 +475,30 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #9aa1a7;
   background-clip: content-box;
+}
+
+/* Bottom status bar: current sync activity. */
+.breeze-statusbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  margin: 0.5rem -0.5rem -0.5rem -0.5rem;
+  min-height: 1.75rem;
+  background: var(--breeze-bg-alt);
+  border-top: 1px solid var(--breeze-border);
+  color: var(--breeze-text-dim);
+  font-size: 0.85em;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.breeze-statusbar .icon {
+  color: var(--breeze-text-dim);
+  margin-bottom: 0;
+}
+
+.breeze-statusbar .breeze-statusbar-active {
+  color: var(--breeze-accent);
 }

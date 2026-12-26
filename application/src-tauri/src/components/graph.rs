@@ -1,7 +1,11 @@
-//! Shared Graph helpers: HTTP client, DriveRef addressing, paging.
+//! Shared Graph helpers: HTTP client, DriveRef addressing, paging,
+//! file streaming.
 
 use serde_json::Value;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use tokio::io::AsyncWriteExt;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 pub const CANCELLED: &str = "__cancelled__";
@@ -9,7 +13,15 @@ pub const CANCELLED: &str = "__cancelled__";
 /// One shared client for the whole app (connection pooling).
 pub fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+    // Timeouts keep a stalled Graph response from hanging a whole sync
+    // pass (and freezing the "currently syncing" status) forever.
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 pub fn field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -137,4 +149,46 @@ pub fn join_rel(rel: &str, name: &str) -> String {
     } else {
         format!("{rel}/{name}")
     }
+}
+
+/// Stream a drive item to disk. Returns Ok(true) when content was
+/// written, Ok(false) when the local copy already matches (skip).
+pub async fn download_to_file(
+    url: &str,
+    token: &str,
+    dest: &Path,
+    expected_size: u64,
+    running: &AtomicBool,
+    force: bool,
+) -> Result<bool, String> {
+    if !force && expected_size > 0 {
+        if let Ok(meta) = tokio::fs::metadata(dest).await {
+            if meta.len() == expected_size {
+                return Ok(false); // already downloaded
+            }
+        }
+    }
+    let resp = http_client()
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download {url} -> {}", resp.status()));
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("create {dest:?} failed: {e}"))?;
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read failed: {e}"))? {
+        if !running.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("write failed: {e}"))?;
+    }
+    file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+    Ok(true)
 }

@@ -2,7 +2,7 @@
 
 use crate::engine::{SyncDirsConfig, SyncEngine, SyncSettings};
 use crate::graph::{DriveRef, http_client};
-use crate::shared_list::{CachedSharedList, CACHE_TTL_MS};
+use crate::shared_list::CachedSharedList;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
 
@@ -43,15 +43,15 @@ pub async fn sync_start(
     app: AppHandle,
 ) -> Result<(), String> {
     engine.running.store(false, Ordering::Relaxed);
-    if let Some(handle) = engine.handle.lock().unwrap().take() {
+    if let Some(handle) = engine.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
         handle.abort();
     }
-    *engine.excluded.lock().unwrap() = settings.excluded_ids.clone();
-    *engine.dirs.lock().unwrap() = crate::engine::SyncDirsConfig {
+    *engine.excluded.lock().unwrap_or_else(|p| p.into_inner()) = settings.excluded_ids.clone();
+    *engine.dirs.lock().unwrap_or_else(|p| p.into_inner()) = SyncDirsConfig {
         my_files_dir: settings.my_files_dir.clone(),
         shared_with_me_dir: settings.shared_with_me_dir.clone(),
     };
-    *engine.token.lock().unwrap() = access_token.clone();
+    *engine.token.lock().unwrap_or_else(|p| p.into_inner()) = access_token.clone();
     engine.epoch.fetch_add(1, Ordering::Relaxed);
     engine.running.store(true, Ordering::Relaxed);
     let handle = tokio::spawn(crate::engine::run_engine(
@@ -66,7 +66,7 @@ pub async fn sync_start(
         app,
         engine.running.clone(),
     ));
-    *engine.handle.lock().unwrap() = Some(handle);
+    *engine.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
     Ok(())
 }
 
@@ -77,8 +77,8 @@ pub async fn sync_update_settings(
     settings: SyncSettings,
     engine: State<'_, SyncEngine>,
 ) -> Result<(), String> {
-    *engine.excluded.lock().unwrap() = settings.excluded_ids;
-    *engine.dirs.lock().unwrap() = crate::engine::SyncDirsConfig {
+    *engine.excluded.lock().unwrap_or_else(|p| p.into_inner()) = settings.excluded_ids;
+    *engine.dirs.lock().unwrap_or_else(|p| p.into_inner()) = SyncDirsConfig {
         my_files_dir: settings.my_files_dir,
         shared_with_me_dir: settings.shared_with_me_dir,
     };
@@ -93,7 +93,7 @@ pub async fn sync_set_token(
     access_token: String,
     engine: State<'_, SyncEngine>,
 ) -> Result<(), String> {
-    *engine.token.lock().unwrap() = access_token;
+    *engine.token.lock().unwrap_or_else(|p| p.into_inner()) = access_token;
     Ok(())
 }
 
@@ -101,7 +101,7 @@ pub async fn sync_set_token(
 #[tauri::command]
 pub async fn sync_stop(engine: State<'_, SyncEngine>) -> Result<(), String> {
     engine.running.store(false, Ordering::Relaxed);
-    if let Some(handle) = engine.handle.lock().unwrap().take() {
+    if let Some(handle) = engine.handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
         handle.abort();
     }
     Ok(())

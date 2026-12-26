@@ -2,17 +2,15 @@ import { Component, type JSX } from "preact";
 import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { debug, warn } from "@tauri-apps/plugin-log";
 import {
   save as saveFileDialog,
 } from "@tauri-apps/plugin-dialog";
-import { debug, warn } from "@tauri-apps/plugin-log";
 import { acquireGraphToken } from "../auth/msal";
 import {
   enterCrumb,
-  formatSize,
   isFolder,
   itemKey,
-  itemSize,
   itemWebUrl,
   listChildren,
   listView,
@@ -22,134 +20,32 @@ import {
   type DriveItem,
   type SourceCounts,
   type SourceView,
-} from "../graph";
-import { getSetting, setSetting } from "../storage";
+} from "../components/graph";
+import { getSetting, setSetting } from "./storage";
+import { FaCloud, FaFolder, FaShareAlt, FaSync } from "react-icons/fa";
+import { Breadcrumb, Button, Form, Icon, Notification } from "react-bulma-components";
 import {
-  FaCheckCircle,
-  FaCloud,
-  FaCloudDownloadAlt,
-  FaDownload,
-  FaFile,
-  FaFolder,
-  FaFolderOpen,
-  FaShareAlt,
-  FaSortDown,
-  FaSortUp,
-  FaSync,
-} from "react-icons/fa";
-import {
-  Breadcrumb,
-  Button,
-  Form,
-  Icon,
-  Notification,
-  Table,
-  Tag,
-} from "react-bulma-components";
+  FileTable,
+  type SortDir,
+  type SortKey,
+} from "./FileTable";
 
 // Open the app with ?debug=1 to see per-source item counts.
 const DEBUG_MODE = window.location.search.includes("debug");
 
-// Legacy localStorage key (before settings moved to the Tauri store);
-// migrated once on startup.
-const LEGACY_UNCHECKED_KEY = "onedrive:unchecked-sync";
-
 // Item keys excluded from the future disk sync (Tauri store key).
 const UNCHECKED_SETTING_KEY = "uncheckedSyncIds";
 
-// Local target folder per sidebar view: sync of "my files" and of
-// "shared with me" each write into their own directory. Persisted in the
-// Tauri store (see storage.ts).
+// Local target folder per sidebar view (Tauri store key).
 const SYNC_DIR_SETTING_KEY = "syncDirs";
-
-export type SyncDirs = Partial<Record<SourceView, string>>;
-
-type SortKey = "name" | "size" | "modified";
-type SortDir = "asc" | "desc";
-
-const FILE_SORT_SETTING_KEY = "fileSort";
 
 const VIEWS: { key: SourceView; label: string; icon: JSX.Element }[] = [
   { key: "my-files", label: "My files", icon: <FaFolder /> },
   { key: "shared-with-me", label: "Shared with me", icon: <FaShareAlt /> },
 ];
 
-interface LocalStatusProps {
-  dir: string | undefined;
-  relPath: string;
-  tick: number;
-}
-
-/** Per-file local presence icon: checks its own path asynchronously and
- * re-checks whenever the row or the global tick changes (a sync pass
- * finished). */
-class LocalStatusIcon extends Component<
-  LocalStatusProps,
-  { exists: boolean | null }
-> {
-  state = { exists: null as boolean | null };
-
-  componentDidMount() {
-    void this.check();
-  }
-
-  componentDidUpdate(prev: LocalStatusProps) {
-    if (
-      prev.tick !== this.props.tick ||
-      prev.relPath !== this.props.relPath ||
-      prev.dir !== this.props.dir
-    ) {
-      void this.check();
-    }
-  }
-
-  private async check(): Promise<void> {
-    const { dir, relPath } = this.props;
-    if (!dir || !relPath) {
-      this.setState({ exists: false });
-      return;
-    }
-    try {
-      const [exists] = await invoke<boolean[]>("local_files_exist", {
-        dir,
-        relPaths: [relPath],
-      });
-      this.setState({ exists: Boolean(exists) });
-    } catch (error) {
-      void warn(`[onedrive] presence check for ${relPath} failed: ${error}`);
-      this.setState({ exists: false });
-    }
-  }
-
-  render() {
-    if (this.state.exists) {
-      return (
-        <Icon color="success" title="Present in the local sync folder">
-          <FaCheckCircle />
-        </Icon>
-      );
-    }
-    return (
-      <Icon color="info" title="Not downloaded yet (cloud only)">
-        <FaCloudDownloadAlt />
-      </Icon>
-    );
-  }
-}
-
-
-interface BrowserProps {
-  user: AccountInfo;
-  syncRunning: boolean;
-  syncDirs: SyncDirs; // local target folder per view (owned by App)
-  currentView: SourceView; // active sidebar view (owned by App)
-  onViewChange?: (view: SourceView) => void;
-}
-
 interface BrowserState {
   view: SourceView; // which sidebar view is active
-  sortBy: SortKey;
-  sortDir: SortDir;
   crumbs: Crumb[]; // last crumb = current folder (root = view listing)
   items: DriveItem[];
   loading: boolean;
@@ -161,20 +57,26 @@ interface BrowserState {
   searchResults: DriveItem[] | null; // null = normal listing
   searchLabel: string;
   statusTick: number; // bumped to re-check per-file statuses
+  sortBy: SortKey;
+  sortDir: SortDir;
   downloading: Record<string, boolean>; // itemKey → save in progress
   uncheckedIds: string[]; // item keys excluded from future disk sync
-  syncDirs: SyncDirs; // local target folder per view
+  localPresence: Record<string, boolean>; // rel path → file on disk?
   tooltip: { text: string; x: number; y: number } | null;
 }
 
 export default class OneDriveBrowser extends Component<
-  BrowserProps,
+  {
+    user: AccountInfo;
+    syncRunning: boolean;
+    syncDirs: Record<string, string>;
+    currentView: SourceView;
+    onViewChange?: (view: SourceView) => void;
+  },
   BrowserState
 > {
   state: BrowserState = {
     view: "my-files",
-    sortBy: "name",
-    sortDir: "asc",
     crumbs: [ROOT_CRUMB],
     items: [],
     loading: true,
@@ -186,14 +88,17 @@ export default class OneDriveBrowser extends Component<
     searchResults: null,
     searchLabel: "",
     statusTick: 0,
+    sortBy: "name",
+    sortDir: "asc",
     downloading: {},
     uncheckedIds: [],
-    syncDirs: {},
+    localPresence: {},
     tooltip: null,
   };
 
   // Listeners are cleaned up on unmount (they return promises).
   private unlisteners: Promise<() => void>[] = [];
+  private presenceTimer?: number;
 
   componentDidMount() {
     this.unlisteners.push(
@@ -217,33 +122,12 @@ export default class OneDriveBrowser extends Component<
     );
     void this.load();
     void this.restoreUncheckedIds();
-    void this.restoreSort();
   }
-
-  private async restoreSort(): Promise<void> {
-    const stored = await getSetting<{ sortBy: SortKey; sortDir: SortDir }>(
-      FILE_SORT_SETTING_KEY,
-    );
-    if (stored?.sortBy) {
-      this.setState({
-        sortBy: stored.sortBy,
-        sortDir: stored.sortDir ?? "asc",
-      });
-    }
-  }
-
-  /** Column-header click: new column → ascending; same column → flip. */
-  private handleSort = (key: SortKey): void => {
-    const { sortBy, sortDir } = this.state;
-    const next = {
-      sortBy: key,
-      sortDir: sortBy === key ? (sortDir === "asc" ? "desc" : "asc") : "asc",
-    } as { sortBy: SortKey; sortDir: SortDir };
-    this.setState(next);
-    void setSetting(FILE_SORT_SETTING_KEY, next);
-  };
 
   componentWillUnmount() {
+    if (this.presenceTimer !== undefined) {
+      window.clearTimeout(this.presenceTimer);
+    }
     for (const promise of this.unlisteners.splice(0)) {
       void promise.then((unlisten) => unlisten());
     }
@@ -254,10 +138,10 @@ export default class OneDriveBrowser extends Component<
     if (!stored) {
       // One-time migration from the legacy localStorage persistence.
       try {
-        const legacy = window.localStorage.getItem(LEGACY_UNCHECKED_KEY);
+        const legacy = window.localStorage.getItem("onedrive:unchecked-sync");
         if (legacy) {
           stored = JSON.parse(legacy) as string[];
-          window.localStorage.removeItem(LEGACY_UNCHECKED_KEY);
+          window.localStorage.removeItem("onedrive:unchecked-sync");
           if (stored.length) {
             void setSetting(UNCHECKED_SETTING_KEY, stored);
           }
@@ -295,14 +179,13 @@ export default class OneDriveBrowser extends Component<
           ? await listView(this.props.user, view, force)
           : await listChildren(this.props.user, crumbs);
       this.setState({
-        crumbs,
-        view,
         items: result.items,
         sharedWarning: result.sharedWarning,
         counts: result.counts,
         loading: false,
         statusTick: this.state.statusTick + 1,
       });
+      this.schedulePresenceCheck();
     } catch (error) {
       void warn(
         `[onedrive] load failed (${view}, depth ${crumbs.length}): ${error}`,
@@ -354,8 +237,46 @@ export default class OneDriveBrowser extends Component<
           searchResults: state.searchResults ? searchResults : null,
         };
       });
+      this.schedulePresenceCheck();
     } catch (error) {
       void debug(`[onedrive] silent refresh failed: ${error}`);
+    }
+  };
+
+  /** Debounced batched local-presence check: one IPC call for the whole
+   * listing instead of one per row. */
+  private schedulePresenceCheck = (): void => {
+    if (this.presenceTimer !== undefined) {
+      window.clearTimeout(this.presenceTimer);
+    }
+    this.presenceTimer = window.setTimeout(() => {
+      this.presenceTimer = undefined;
+      void this.refreshLocalPresence();
+    }, 200);
+  };
+
+  private refreshLocalPresence = async (): Promise<void> => {
+    const dir = this.props.syncDirs[this.state.view];
+    const items = this.state.searchResults ?? this.state.items;
+    if (!dir || !items.length || this.state.searchResults) {
+      if (Object.keys(this.state.localPresence).length) {
+        this.setState({ localPresence: {} });
+      }
+      return;
+    }
+    const relPaths = items.map((item) => this.relPathFor(item));
+    try {
+      const flags = await invoke<boolean[]>("local_files_exist", {
+        dir,
+        relPaths,
+      });
+      const map: Record<string, boolean> = {};
+      relPaths.forEach((rel, i) => {
+        map[rel] = flags[i] ?? false;
+      });
+      this.setState({ localPresence: map });
+    } catch (error) {
+      void warn(`[onedrive] local presence check failed: ${error}`);
     }
   };
 
@@ -371,10 +292,7 @@ export default class OneDriveBrowser extends Component<
     );
     void this.load([
       ...this.state.crumbs,
-      enterCrumb(
-        this.state.crumbs[this.state.crumbs.length - 1],
-        item,
-      ),
+      enterCrumb(this.state.crumbs[this.state.crumbs.length - 1], item),
     ]);
   };
 
@@ -464,6 +382,7 @@ export default class OneDriveBrowser extends Component<
           searchLabel: query,
           searching: false,
         });
+        this.schedulePresenceCheck();
       } catch (error) {
         this.setState({
           error: error instanceof Error ? error.message : String(error),
@@ -484,6 +403,7 @@ export default class OneDriveBrowser extends Component<
 
   private clearSearch = (): void => {
     this.setState({ searchResults: null, searchLabel: "", searchInput: "" });
+    this.schedulePresenceCheck();
   };
 
   /** Crumb stack leading to the folder that contains a search result. */
@@ -504,9 +424,6 @@ export default class OneDriveBrowser extends Component<
     );
     return crumbs;
   };
-
-  private isUnchecked = (item: DriveItem): boolean =>
-    this.state.uncheckedIds.includes(itemKey(item));
 
   private isUncheckedKey = (key: string): boolean =>
     this.state.uncheckedIds.includes(key);
@@ -531,29 +448,27 @@ export default class OneDriveBrowser extends Component<
     }
   }
 
-  private handleToggleItem = (
-    item: DriveItem,
-    e: JSX.TargetedEvent<HTMLInputElement>,
-  ) => {
+  private handleToggleItem = (item: DriveItem, checked: boolean): void => {
     const key = itemKey(item);
-    const checked = e.currentTarget.checked;
     const next = checked
       ? this.state.uncheckedIds.filter((id) => id !== key)
       : [...this.state.uncheckedIds, key];
     this.setState({ uncheckedIds: next });
     void setSetting(UNCHECKED_SETTING_KEY, next);
+    this.schedulePresenceCheck();
     void this.pushSyncSettings();
   };
 
   /** Header checkbox: uncheck all visible items / re-check them all. */
   private handleToggleAll = (): void => {
-    const visible = this.state.items.map(itemKey);
+    const visible = (this.state.searchResults ?? this.state.items).map(itemKey);
     const allChecked = visible.every((key) => !this.isUncheckedKey(key));
     const next = allChecked
       ? [...new Set([...this.state.uncheckedIds, ...visible])]
       : this.state.uncheckedIds.filter((id) => !visible.includes(id));
     this.setState({ uncheckedIds: next });
     void setSetting(UNCHECKED_SETTING_KEY, next);
+    this.schedulePresenceCheck();
     void this.pushSyncSettings();
   };
 
@@ -562,16 +477,6 @@ export default class OneDriveBrowser extends Component<
   private relPathFor = (item: DriveItem): string => {
     const segments = this.state.crumbs.slice(1).map((c) => c.name);
     return [...segments, item.name ?? ""].join("/");
-  };
-
-  /** List display name: names longer than 20 chars are shortened to
-   * first-8 + "..." + last-8. Only for rendering — sorting, paths and
-   * the tooltip use the real name. */
-  private displayName = (item: DriveItem): string => {
-    const name = item.name ?? "";
-    return name.length > 20
-      ? `${name.slice(0, 8)}...${name.slice(-8)}`
-      : name;
   };
 
   /** Graph drive reference for direct item operations (download). Null
@@ -631,24 +536,6 @@ export default class OneDriveBrowser extends Component<
     }
   };
 
-  /** Instant row tooltip: native `title` has an unavoidable ~1s browser
-   * delay, so the full file name is shown via a custom floating box that
-   * appears the moment the pointer enters the row. */
-  private showTooltip = (
-    e: JSX.TargetedMouseEvent<HTMLTableRowElement>,
-    text: string,
-  ): void => {
-    const offset = 14;
-    const maxW = 480;
-    const x = Math.min(e.clientX + offset, window.innerWidth - maxW - 8);
-    const y = e.clientY + offset;
-    this.setState({ tooltip: { text, x, y } });
-  };
-
-  private hideTooltip = (): void => {
-    if (this.state.tooltip) this.setState({ tooltip: null });
-  };
-
   renderSidebar() {
     return (
       <div className="breeze-sidebar" style={{ width: "64px", flexShrink: 0 }}>
@@ -660,7 +547,7 @@ export default class OneDriveBrowser extends Component<
             onClick={() => this.switchView(key)}
             style={{
               marginBottom: "0.25rem",
-              padding: "1.17rem 0",
+              padding: "0.5rem 0",
               height: "5rem",
             }}
             title={label}
@@ -689,6 +576,7 @@ export default class OneDriveBrowser extends Component<
           display: "flex",
           alignItems: "center",
           gap: "0.25rem",
+          marginBottom: "0.5rem",
         }}
       >
         <Button
@@ -734,32 +622,20 @@ export default class OneDriveBrowser extends Component<
     );
   }
 
+  /** List display name: names longer than 20 chars are shortened to
+   * first-8 + "..." + last-8. Only for rendering — sorting, paths and
+   * the tooltip use the real name. */
+  private displayName = (item: DriveItem): string => {
+    const name = item.name ?? "";
+    return name.length > 20
+      ? `${name.slice(0, 8)}...${name.slice(-8)}`
+      : name;
+  };
+
   renderItems() {
     const { loading, error, sharedWarning, searchResults, searchLabel } =
       this.state;
     const displayItems = searchResults ?? this.state.items;
-
-    // Folders always come first (file-manager convention); files and
-    // folders are each sorted by the active column.
-    const dir = this.state.sortDir === "asc" ? 1 : -1;
-    const sorted = [...displayItems].sort((a, b) => {
-      const fa = isFolder(a) ? 0 : 1;
-      const fb = isFolder(b) ? 0 : 1;
-      if (fa !== fb) return fa - fb;
-      let cmp = 0;
-      if (this.state.sortBy === "size") {
-        cmp = itemSize(a) - itemSize(b);
-      } else if (this.state.sortBy === "modified") {
-        const da = Date.parse(a.lastModifiedDateTime ?? "") || 0;
-        const db = Date.parse(b.lastModifiedDateTime ?? "") || 0;
-        cmp = da - db;
-      } else {
-        cmp = (a.name ?? "").localeCompare(b.name ?? "", undefined, {
-          sensitivity: "base",
-        });
-      }
-      return cmp * dir;
-    });
 
     if (error) {
       return <Notification color="danger">{error}</Notification>;
@@ -797,182 +673,63 @@ export default class OneDriveBrowser extends Component<
                 : "Nothing here yet."}
           </Notification>
         ) : (
-          <Table size="narrow" striped hoverable>
-            <thead>
-              <tr>
-                <th style={{ width: "48px" }}>
-                  <input
-                    type="checkbox"
-                    title="Include all listed items in sync"
-                    checked={
-                      this.state.items.length > 0 &&
-                      this.state.items.every((item) => !this.isUnchecked(item))
-                    }
-                    onChange={this.handleToggleAll}
-                  />
-                </th>
-                <th
-                  style={{ width: "48px" }}
-                  title="Present in the local sync folder"
-                >
-                  Local
-                </th>
-                <th
-                  style={{ cursor: "pointer", userSelect: "none" }}
-                  onClick={() => this.handleSort("name")}
-                >
-                  Name{" "}
-                  {this.state.sortBy === "name" &&
-                    (this.state.sortDir === "asc" ? (
-                      <FaSortUp />
-                    ) : (
-                      <FaSortDown />
-                    ))}
-                </th>
-                <th
-                  style={{ cursor: "pointer", userSelect: "none" }}
-                  onClick={() => this.handleSort("size")}
-                >
-                  Size{" "}
-                  {this.state.sortBy === "size" &&
-                    (this.state.sortDir === "asc" ? (
-                      <FaSortUp />
-                    ) : (
-                      <FaSortDown />
-                    ))}
-                </th>
-                <th
-                  className="hide-narrow"
-                  style={{ cursor: "pointer", userSelect: "none" }}
-                  onClick={() => this.handleSort("modified")}
-                >
-                  Modified{" "}
-                  {this.state.sortBy === "modified" &&
-                    (this.state.sortDir === "asc" ? (
-                      <FaSortUp />
-                    ) : (
-                      <FaSortDown />
-                    ))}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.map((item) => {
-                const unchecked = this.isUnchecked(item);
-                const relPath = this.relPathFor(item);
-                return (
-                  <tr
-                    key={itemKey(item)}
-                    onClick={() => this.handleClick(item)}
-                    onMouseEnter={(e) => this.showTooltip(e, item.name ?? "")}
-                    onMouseLeave={() => this.hideTooltip()}
-                    style={{
-                      cursor: "pointer",
-                      opacity: unchecked ? 0.45 : 1,
-                    }}
-                  >
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <input
-                        type="checkbox"
-                        checked={!unchecked}
-                        title={
-                          unchecked ? "Excluded from sync" : "Included in sync"
-                        }
-                        onChange={(e) => this.handleToggleItem(item, e)}
-                      />
-                    </td>
-                    <td>
-                      {this.state.searchResults ? (
-                        <Icon
-                          color="info"
-                          title="Search result (location-independent)"
-                        >
-                          <FaCloudDownloadAlt />
-                        </Icon>
-                      ) : (
-                        <LocalStatusIcon
-                          dir={this.props.syncDirs[this.state.view]}
-                          relPath={relPath}
-                          tick={this.state.statusTick}
-                        />
-                      )}
-                    </td>
-                    <td
-                      style={{ display: "flex", alignItems: "center" }}
-                    >
-                      <Icon style={{ marginRight: "0.5rem" }}>
-                        {isFolder(item) ? <FaFolderOpen /> : <FaFile />}
-                      </Icon>
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {this.displayName(item)}
-                      </span>
-                      {(item.remoteItem || item.remotePath) && (
-                        <Tag
-                          color="info"
-                          size="small"
-                          style={{ marginLeft: "0.5rem", flexShrink: 0 }}
-                        >
-                          Shared
-                        </Tag>
-                      )}
-                      {!isFolder(item) && this.driveRefTagFor(item) && (
-                        <Button
-                          size="small"
-                          type="button"
-                          loading={Boolean(
-                            this.state.downloading[itemKey(item)],
-                          )}
-                          title="Save a copy to disk"
-                          aria-label="Save a copy to disk"
-                          onClick={(
-                            e: JSX.TargetedMouseEvent<HTMLButtonElement>,
-                          ) => {
-                            e.stopPropagation();
-                            void this.handleDownload(item);
-                          }}
-                          style={{
-                            marginLeft: "auto",
-                            border: "none",
-                            background: "transparent",
-                            flexShrink: 0,
-                          }}
-                        >
-                          <Icon color="info">
-                            <FaDownload />
-                          </Icon>
-                        </Button>
-                      )}
-                    </td>
-                    <td>{isFolder(item) ? "—" : formatSize(itemSize(item))}</td>
-                    <td className="hide-narrow">
-                      {item.lastModifiedDateTime
-                        ? new Date(item.lastModifiedDateTime).toLocaleString()
-                        : "—"}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </Table>
+          <FileTable
+            items={displayItems}
+            searchMode={Boolean(searchResults)}
+            sortBy={this.state.sortBy}
+            sortDir={this.state.sortDir}
+            onSort={(key) => this.handleSort(key)}
+            localPresence={this.state.localPresence}
+            getRelPath={(item) => this.relPathFor(item)}
+            displayName={(item) => this.displayName(item)}
+            uncheckedIds={this.state.uncheckedIds}
+            allChecked={false}
+            onToggleAll={() => this.handleToggleAll()}
+            onToggleItem={this.handleToggleItem}
+            onRowClick={(item) => this.handleClick(item)}
+            onRowHover={(e, text) => this.showTooltip(e, text)}
+            onRowHoverLeave={() => this.hideTooltip()}
+            downloading={this.state.downloading}
+            onDownload={(item) => void this.handleDownload(item)}
+            canDownload={(item) => Boolean(this.driveRefTagFor(item))}
+          />
         )}
       </>
     );
   }
 
+  private handleSort = (key: SortKey): void => {
+    const { sortBy, sortDir } = this.state;
+    const next = {
+      sortBy: key,
+      sortDir: sortBy === key ? (sortDir === "asc" ? "desc" : "asc") : "asc",
+    } as { sortBy: SortKey; sortDir: SortDir };
+    this.setState(next);
+    void setSetting("fileSort", next);
+  };
+
+  /** Instant row tooltip: native `title` has an unavoidable ~1s browser
+   * delay, so the full file name is shown via a custom floating box that
+   * appears the moment the pointer enters the row. */
+  private showTooltip = (
+    e: JSX.TargetedMouseEvent<HTMLTableRowElement>,
+    text: string,
+  ): void => {
+    const offset = 14;
+    const maxW = 480;
+    const x = Math.min(e.clientX + offset, window.innerWidth - maxW - 8);
+    const y = e.clientY + offset;
+    this.setState({ tooltip: { text, x, y } });
+  };
+
+  private hideTooltip = (): void => {
+    if (this.state.tooltip) this.setState({ tooltip: null });
+  };
+
   render() {
-    // Fixed-height layout grid:
-    //   - the breadcrumbs toolbar is indented by the sidebar width, so it
-    //     starts where the file list interface starts;
-    //   - the sidebar's visual top aligns with the search row (it lives
-    //     in the row below the toolbar);
-    //   - only the file list area scrolls.
-    const contentIndent = "calc(64px + 0.75rem)";
+    // Fixed-height layout: the breadcrumbs toolbar spans the full width
+    // on top; the sidebar starts BELOW it, next to the file list. Only
+    // the file list area scrolls.
     return (
       <div
         style={{
@@ -985,7 +742,9 @@ export default class OneDriveBrowser extends Component<
       >
         <div
           style={{
-            marginLeft: contentIndent,
+            // Align the breadcrumbs panel with the content column — it
+            // never spans the sidebar's horizontal space.
+            marginLeft: "calc(64px + 0.75rem)",
             flexShrink: 0,
             flexGrow: 0,
           }}
@@ -1020,7 +779,6 @@ export default class OneDriveBrowser extends Component<
                 display: "flex",
                 gap: "8px",
                 alignItems: "center",
-                marginTop: "0.5rem",
                 marginBottom: "0.5rem",
                 flexShrink: 0,
               }}
@@ -1030,8 +788,8 @@ export default class OneDriveBrowser extends Component<
                   type="text"
                   placeholder={
                     this.state.view === "my-files"
-                      ? "Search in My files\u2026"
-                      : "Filter Shared with me\u2026"
+                      ? "Search in My files…"
+                      : "Filter Shared with me…"
                   }
                   value={this.state.searchInput}
                   onInput={this.handleSearchInput}

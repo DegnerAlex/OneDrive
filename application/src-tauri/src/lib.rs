@@ -1,10 +1,13 @@
 //! BolierplateTauri / OneDrive — Tauri backend entry point.
 
 mod commands;
+mod components;
 mod engine;
-mod graph;
 mod manifest;
 mod shared_list;
+
+// The Graph helpers keep their canonical `crate::graph` path.
+pub use components::graph;
 
 use engine::SyncEngine;
 use shared_list::SharedListCache;

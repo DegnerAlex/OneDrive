@@ -1,21 +1,19 @@
 import { Component } from "preact";
 import { FaDownload, FaFolder, FaShareAlt, FaTimes } from "react-icons/fa";
 import { Button, Icon } from "react-bulma-components";
-import type { SyncDirs } from "./onedrive/Browser";
-
-export type SyncPickerView = "my-files" | "shared-with-me";
-
-interface SyncFolderPickerProps {
-  currentView: SyncPickerView;
-  syncDirs: SyncDirs;
-  onChoose: () => void;
-  onClear: () => void;
-}
+import type { SourceView, SyncDirs } from "./graph";
 
 function baseName(path: string | undefined): string | null {
   if (!path) return null;
   const parts = path.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : path;
+}
+
+interface SyncFolderPickerProps {
+  currentView: SourceView;
+  syncDirs: SyncDirs;
+  onChoose: () => void;
+  onClear: () => void;
 }
 
 /** Label + [choose folder | clear] button pair + absolute path hint for
@@ -221,7 +219,7 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
         <div
           style={{
             fontSize: 11,
-            color: "var(--breeze-text, #232629)",
+            color: "var(--breeze-text-dim, #6e7479)",
             maxWidth: 300,
             whiteSpace: "nowrap",
             overflow: "hidden",

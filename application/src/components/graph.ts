@@ -1,7 +1,7 @@
 import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { debug, warn } from "@tauri-apps/plugin-log";
-import { acquireGraphToken } from "./auth/msal";
+import { acquireGraphToken } from "../auth/msal";
 
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
@@ -285,6 +285,7 @@ export interface ListViewResult {
 }
 
 export type SourceView = "my-files" | "shared-with-me";
+export type SyncDirs = Partial<Record<SourceView, string>>;
 
 // Short-lived cache so switching views feels instant; the Refresh button
 // bypasses it (force=true).

@@ -58,6 +58,15 @@ fn migrate_kind_column(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// In-memory manifest with the full schema — for tests.
+#[cfg(test)]
+pub(crate) fn open_in_memory_manifest() -> Connection {
+    let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+    conn.execute_batch(MANIFEST_SQL).expect("manifest schema");
+    migrate_kind_column(&conn).expect("manifest migration");
+    conn
+}
+
 #[derive(Clone)]
 pub struct ManifestRow {
     pub item_key: String,
@@ -104,7 +113,7 @@ pub fn manifest_upsert_file(
     conn: &StdMutex<Connection>,
     row: &ManifestRow,
 ) {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     let now = crate::graph::now_ms();
     let _ = conn.execute(
         "INSERT INTO manifest (item_key, view, rel_path, item_id, drive_ref, kind, etag, ctag, size, local_mtime_ms, local_path, updated_at)
@@ -133,7 +142,7 @@ pub fn manifest_by_local_path(
     conn: &StdMutex<Connection>,
     path: &Path,
 ) -> Option<ManifestRow> {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     conn.query_row(
         &format!(
             "SELECT {ROW_COLUMNS} FROM manifest WHERE local_path = ?1"
@@ -148,7 +157,7 @@ pub fn manifest_by_item_key(
     conn: &StdMutex<Connection>,
     item_key: &str,
 ) -> Option<ManifestRow> {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     conn.query_row(
         &format!(
             "SELECT {ROW_COLUMNS} FROM manifest WHERE item_key = ?1"
@@ -160,7 +169,7 @@ pub fn manifest_by_item_key(
 }
 
 pub fn manifest_rows_for_view(conn: &StdMutex<Connection>, view: &str) -> Vec<ManifestRow> {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     let mut stmt = match conn.prepare(&format!(
         "SELECT {ROW_COLUMNS} FROM manifest WHERE view = ?1"
     )) {
@@ -175,7 +184,7 @@ pub fn manifest_rows_for_view(conn: &StdMutex<Connection>, view: &str) -> Vec<Ma
 }
 
 pub fn manifest_delete(conn: &StdMutex<Connection>, item_key: &str) {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     let _ = conn.execute(
         "DELETE FROM manifest WHERE item_key = ?1",
         rusqlite::params![item_key],
@@ -184,35 +193,56 @@ pub fn manifest_delete(conn: &StdMutex<Connection>, item_key: &str) {
 
 /// Remove all rows under a locally deleted directory (inclusive).
 pub fn manifest_delete_subtree(conn: &StdMutex<Connection>, local_path: &str) {
-    let conn = conn.lock().unwrap();
+    let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
     let _ = conn.execute(
         "DELETE FROM manifest WHERE local_path = ?1 OR local_path LIKE ?2",
         rusqlite::params![local_path, format!("{local_path}/%")],
     );
 }
 
-/// Decide what to do with a local file whose remote counterpart is being
-/// removed (unchecked): delete when the file still matches the manifest
-/// (downloaded by us, unchanged since), otherwise keep it — it is either
-/// user-created or locally modified.
-pub enum LocalFileAction {
-    Delete,
-    Keep,
+
+/// Compare a local file against the manifest row:
+/// - `Matches`  — present and unchanged since sync (safe to skip/delete)
+/// - `Modified` — present but changed by the user (never overwrite)
+/// - `Missing`  — absent locally (row may still exist, or never synced)
+pub enum LocalFileState {
+    Matches,
+    Modified,
+    Missing,
 }
 
-pub fn local_file_action(conn: &StdMutex<Connection>, path: &Path) -> LocalFileAction {
+pub fn local_state(
+    conn: &StdMutex<Connection>,
+    path: &Path,
+    item_key: &str,
+) -> LocalFileState {
     let Ok(meta) = std::fs::metadata(path) else {
-        return LocalFileAction::Keep;
+        return LocalFileState::Missing;
     };
-    match manifest_by_local_path(conn, path) {
-        Some(row)
-            if row.size == meta.len() as i64
-                && mtime_ms_of(&meta) == Some(row.local_mtime_ms) =>
+    let mtime = mtime_ms_of(&meta);
+    match manifest_by_item_key(conn, item_key) {
+        Some(mut row)
+            if row.size == meta.len() as i64 && row.local_mtime_ms >= 0 =>
         {
-            manifest_delete(conn, &row.item_key);
-            LocalFileAction::Delete
+            // Legacy rows (mtime recorded as 0) are re-baselined to the
+            // actual file mtime when the size matches — otherwise every
+            // file downloaded before the fix would look "modified".
+            if row.local_mtime_ms == 0 && mtime.is_some() {
+                row.local_mtime_ms = mtime.unwrap();
+                let conn = conn.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE manifest SET local_mtime_ms = ?1 WHERE item_key = ?2",
+                    rusqlite::params![row.local_mtime_ms, row.item_key],
+                );
+            }
+            if Some(row.local_mtime_ms) == mtime {
+                LocalFileState::Matches
+            } else {
+                LocalFileState::Modified
+            }
         }
-        _ => LocalFileAction::Keep, // user-created or locally modified
+        Some(_) => LocalFileState::Modified,
+        None => LocalFileState::Missing,
     }
 }
 

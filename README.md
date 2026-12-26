@@ -1,4 +1,4 @@
-# OneDrive (BoilerplateTauri)
+# OneDrive
 
 A **Microsoft OneDrive desktop client** built with Tauri 2 + Preact, developed entirely inside Docker containers.
 
@@ -6,45 +6,47 @@ The whole dev loop — the frontend (Vite dev server) and the native part (Rust 
 
 ## Features
 
-- **Microsoft sign-in** — MSAL v5 (`@azure/msal-browser`), PKCE + redirect flow, silent SSO on restart, automatic token refresh for the background engine.
-- **File browser** — My files and Shared with me views (direct grants, `sharedWithMe`, Office Graph insights), breadcrumbs navigation, search, sorting by name/size/date, full-name tooltips.
-- **Breeze UI** — KDE Plasma styled components (flat buttons, Dolphin-style breadcrumbs and places panel, thin scrollbars).
-- **Sync engine** (Rust, background tokio task):
-  - bidirectional: downloads changes from OneDrive, uploads new local files;
-  - per-view sync folders (Private files / Shared files are configured independently);
-  - per-item exclusions (checkboxes) with a SQLite manifest (`WAL`), synced-state signatures (size + mtime, eTag/cTag) so locally modified files are never overwritten or deleted — they are renamed with a `hostname.date` suffix;
-  - local deletions propagate to the server only when versions match;
-  - instant reaction to file changes via a recursive fs watcher (`notify`);
-  - 401 → hot token refresh (no engine restart), unknown errors surfaced in the UI.
+### Authentication
 
-## What's inside
+- **Microsoft sign-in** — MSAL v5 (`@azure/msal-browser`), redirect flow with PKCE against the `common` authority; both personal and work/school accounts. Consent for all scopes happens on the first sign-in.
+- **Delegated Graph scopes** — `User.Read`, `Files.ReadWrite`, `Files.ReadWrite.All`, `Sites.ReadWrite.All` (write scopes are required for uploads, `Sites.ReadWrite.All` covers SharePoint-backed shared folders), `offline_access` (refresh tokens for the background engine).
+- **Persistent session** — the MSAL token cache lives in `localStorage` and survives app restarts; without a cached account a cookie-based silent SSO (`ssoSilent`) restores the session without interaction.
+- **Token lifecycle** — silent renewal with a redirect fallback when interaction is required. The sync engine gets fresh tokens hot-swapped: it requests one via the `sync-need-token` event and the frontend also pushes a new token proactively every 45 minutes — no engine restart.
 
-| Component | Description |
-|---|---|
-| `application/` | The Tauri app: Preact frontend (`src/`), Rust backend (`src-tauri/`), mounted into the containers as `/srv`. |
-| `application/src/auth/msal.ts` | MSAL configuration and Graph token acquisition. |
-| `application/src/graph.ts` | Microsoft Graph layer: listings, search, shared-with-me sources. |
-| `application/src/onedrive/Browser.tsx` | File browser UI (sidebar, breadcrumbs, table, checkboxes, search). |
-| `application/src-tauri/src/engine.rs` | Rust sync engine (download/upload/deletions/fs watcher). |
-| `application/src-tauri/src/manifest.rs` | SQLite sync manifest (WAL). |
-| `docker/frontend/Dockerfile` | Node.js 22 + pnpm, build tools (gcc, make, etc.). Runs the Vite dev server on port `1422`. |
-| `docker/application/Dockerfile` | Rust toolchain + `tauri-cli`, Tauri system dependencies (WebKitGTK etc.), Node.js 22 + pnpm. Runs `cargo tauri dev`. |
-| `docker-compose.yaml` | Two services (`frontend`, `application`): GUI passthrough (Wayland/X11), host D-Bus, GPU (`/dev/dri`), FUSE for the AppImage bundler, persistent cargo-registry volume. GPU passthrough works on both NVIDIA (Container Toolkit) and AMD/Intel hosts out of the box (`/dev/dri` covers Vulkan via RADV and OpenCL via Mesa). |
+### File browser
 
-## Requirements
+- **Two views** — *My files* (the user's own drive) and *Shared with me*, the latter merged and deduplicated from three Graph sources: root shortcuts, direct sharing grants (`/me/drive/sharedWithMe`), and Office Graph insights (`/me/insights/shared`) for files shared via Teams/SharePoint.
+- **Instant "Shared with me"** — right after sign-in the Rust backend rebuilds the shared list in the background and caches it (5 min TTL); the view opens from the cache and refreshes silently when the preload finishes. The JS side keeps its own 5-minute view cache so switching views is instant; the Refresh button bypasses it.
+- **Navigation** — breadcrumbs with per-kind addressing: own-drive folders by path, shared folders by `driveId + itemId`, insight folder stubs via parsed OneDrive-for-Business personal-site URLs (`/personal/{upn}/Documents/…` → `/users/{upn}/drive`).
+- **Search** — *My files*: full-drive search via Graph `search(q='…')`, results are navigable to their containing folder; *Shared with me*: client-side filtering.
+- **Listing details** — folders first, then case-insensitive by name; size/date columns; full-name tooltips on truncated names (custom instant tooltips, no native `title` delay); folders show child counts.
+- **Open & save** — any file opens in the *host's* default browser via its `webUrl` (routed through the host `xdg-desktop-portal` over the mounted D-Bus session, with `xdg-open`/`gio` fallbacks), or is saved anywhere with the native "Save as" dialog, streaming the download straight to disk.
+- **Local presence** — in folders under sync, a column shows which files already exist on disk; checked with a debounced, batched IPC call for the whole page.
+- **Live refresh** — after every sync pass the current listing re-fetches silently (no spinner, no flicker), so added/deleted files and presence icons stay current while a folder is open.
+- **Debug mode** — `?debug=1` shows per-source item counts (root / direct grants / insights).
 
-- Linux (Wayland or X11 session)
-- Docker + Docker Compose v2
-- GPU passthrough works on NVIDIA (Container Toolkit) and AMD/Intel hosts out of the box (`/dev/dri` covers Vulkan via RADV and OpenCL via Mesa)
-- A Microsoft Entra ID app registration (see below)
+### Profile & settings
 
-## Azure setup
+- **Profile row** — avatar (Graph photo, cached as a data URL), display name, sign-out, and an "Open OneDrive in browser" button (drive `webUrl`, cached).
+- **Sync folder per view** — native directory picker; one target folder for *Private files*, one for *Shared files*, independently set or cleared. Clearing one view stops only that view; the other keeps syncing.
+- **Exclusions** — per-item checkboxes (plus check-all/none on the header), persisted in the Tauri store and hot-pushed to the running engine; applies from the next pass.
+- **Persistent sync state** — the running flag, folder targets and exclusions survive restarts; if sync was running before relaunch, the engine restarts automatically.
+- **Status surfaced** — sync errors appear in a notification banner, "Sync paused: …" is shown while a target folder is missing, and the banner clears itself after a clean pass.
 
-1. Register an app at portal.azure.com → **Microsoft Entra ID → App registrations**:
-   - Supported account types: *Personal Microsoft accounts and work/school accounts*
-   - Platform: **Single-page application**, redirect URIs: `http://localhost:1420` (dev) and `tauri://localhost` (production)
-2. Put the *Application (client) ID* into `application/.env.local` as `VITE_AZURE_CLIENT_ID`.
-3. Delegated Graph scopes used by the app: `User.Read`, `Files.ReadWrite`, `Files.ReadWrite.All`, `Sites.ReadWrite.All`, `offline_access` (write scopes are required for uploads; consent happens on first sign-in).
+### Sync engine (Rust, background tokio task)
+
+- **Bidirectional** — a download pass walks the remote tree iteratively and fetches changes into the view's folder; an upload pass walks the local tree and pushes files not yet in the manifest.
+- **Uploads** — via chunked upload sessions (5 MiB chunks); an empty placeholder item is created first (a 409 conflict adopts the existing item), and missing remote subfolders are created automatically along the path.
+- **Conflict safety** — a SQLite manifest (WAL mode) stores the synced-state signature of every item (size + mtime, eTag/cTag). Locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<mtime>` instead.
+- **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; the sweep is throttled per row.
+- **Instant reaction** — a recursive filesystem watcher (`notify`) queues newly created local files for upload within seconds instead of waiting for the next poll; full passes repeat every 60 seconds.
+- **Hot reconfiguration** — exclusions, target folders and token swaps apply while the engine is running (an epoch bump wakes it immediately); restarting the sync aborts and replaces the previous engine task.
+- **Resilience** — a 401 triggers a hot token refresh without an engine restart; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
+
+### UI
+
+- **Breeze styling** — KDE Plasma look: flat buttons, Dolphin-style breadcrumbs and places sidebar, thin scrollbars (custom `theme.css`).
+- **Fixed-height layout** — breadcrumbs on top, places panel beside the file list; only the file list scrolls.
 
 ## Quick start
 
@@ -74,6 +76,42 @@ docker compose up
 - **`cargo-registry` volume** — persistent cargo registry: `gen/android` references crates by absolute paths, which must survive across `docker compose run` sessions.
 - **UID/GID** — passed via build args (`${UID:-1000}`) so files created in the container belong to your user on the host.
 - **Shared with me** — built from three Graph sources (`/me/drive/root` shortcuts, `/me/drive/sharedWithMe`, `/me/insights/shared`); folders without a drive reference are navigated via parsed personal-site URLs (`/users/{upn}/drive`).
+
+## Libraries
+
+### Frontend
+
+**Runtime dependencies**
+
+- `preact` + `@preact/compat` — UI framework with a React-compatible layer
+- `bulma` + `react-bulma-components` — styling and UI components
+- `react-icons` — icon set
+- `prop-types` — component prop validation
+- `@azure/msal-browser` — Microsoft Authentication Library (OAuth 2.0 / PKCE for the OneDrive API)
+- `@tauri-apps/api` — Tauri JavaScript API
+- `@tauri-apps/plugin-dialog` — native dialogs
+- `@tauri-apps/plugin-log` — logging
+- `@tauri-apps/plugin-opener` — opening URLs / files
+- `@tauri-apps/plugin-store` — persistent key-value store (sync folder settings)
+
+**Dev dependencies**
+
+- `vite` + `@preact/preset-vite` — build tooling, dev server / HMR on port `1422`
+- `typescript` — type checking (`tsc && vite build`)
+- `@tauri-apps/cli` — Tauri CLI on the JS side
+
+### Backend
+
+- `tauri` 2 — application framework
+- `tauri-plugin-opener`, `tauri-plugin-dialog`, `tauri-plugin-log`, `tauri-plugin-store` — Tauri plugins (Rust side)
+- `tauri-build` — Tauri build integration (build dependency)
+- `tokio` — async runtime for the background sync engine
+- `reqwest` — HTTP client for the Microsoft Graph / OneDrive REST API (JSON + rustls-tls)
+- `rusqlite` — SQLite sync manifest (bundled, WAL)
+- `notify` — recursive filesystem watcher
+- `serde` / `serde_json` — serialization
+- `chrono` — date/time handling
+- `log` — logging facade
 
 ## License
 

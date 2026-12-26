@@ -2,7 +2,7 @@ import { Component } from "preact";
 import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FaGlobe, FaMicrosoft, FaPause, FaPlay } from "react-icons/fa";
+import { FaMicrosoft } from "react-icons/fa";
 import { debug } from "@tauri-apps/plugin-log";
 import {
   Button,
@@ -19,10 +19,12 @@ import {
   signIn,
   signOut,
 } from "./auth/msal";
-import { preloadSharedList } from "./graph";
-import { getSetting, setSetting } from "./storage";
-import OneDriveBrowser, { type SyncDirs } from "./onedrive/Browser";
-import { SyncFolderPicker } from "./SyncFolderPicker";
+import { preloadSharedList } from "./components/graph";
+import { getSetting, setSetting } from "./components/storage";
+import OneDriveBrowser from "./components/Browser";
+import type { SyncDirs } from "./components/graph";
+import { ProfileRow } from "./components/ProfileRow";
+import { StatusBar, type SyncCurrent } from "./components/StatusBar";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 // Tauri store key: whether the background file sync should be running.
@@ -49,6 +51,7 @@ interface AppState {
   webUrl: string | null; // OneDrive web URL for the "open in browser" button
   syncDirs: SyncDirs; // local target folder per view
   currentView: "my-files" | "shared-with-me"; // active sidebar view
+  syncCurrent: SyncCurrent | null; // file the engine transfers right now
 }
 
 export default class App extends Component<AppProps, AppState> {
@@ -63,6 +66,7 @@ export default class App extends Component<AppProps, AppState> {
     webUrl: null,
     syncDirs: {},
     currentView: "my-files",
+    syncCurrent: null,
   };
 
   // Timer id lives outside state: it never affects rendering.
@@ -78,6 +82,18 @@ export default class App extends Component<AppProps, AppState> {
       // proactively on a timer, without restarting the engine.
       listen("sync-need-token", () => {
         void this.refreshSyncToken();
+      }),
+      // A clean sync pass resets the visible error state.
+      listen("sync-cleared", () => {
+        this.setState({ syncError: "" });
+      }),
+      // The engine idles while sync folders are missing.
+      listen("sync-paused", (event) => {
+        this.setState({ syncError: `Sync paused: ${String(event.payload)}` });
+      }),
+      // The file currently being transferred (null when idle).
+      listen("sync-current", (event) => {
+        this.setState({ syncCurrent: event.payload as SyncCurrent | null });
       }),
     );
     this.syncTokenTimer = window.setInterval(() => {
@@ -169,9 +185,18 @@ export default class App extends Component<AppProps, AppState> {
           this.setState({ syncRunning: true });
           void this.startSyncEngine();
         }
-        void this.loadAvatar(user);
-        void this.loadProfileName(user);
-        void this.loadWebUrl(user);
+        void (async () => {
+          try {
+            const token = await acquireGraphToken(user);
+            await Promise.allSettled([
+              this.loadAvatar(token),
+              this.loadProfileName(token),
+              this.loadWebUrl(token),
+            ]);
+          } catch (error) {
+            void debug(`[onedrive] profile load failed: ${error}`);
+          }
+        })();
         void this.restoreSyncDirs();
       }
     } catch (error) {
@@ -247,11 +272,10 @@ export default class App extends Component<AppProps, AppState> {
 
   /** OneDrive home screen URL (drive webUrl from Graph), cached for
    * instant availability after restarts. */
-  private async loadWebUrl(user: AccountInfo): Promise<void> {
+  private async loadWebUrl(token: string): Promise<void> {
     try {
       const cached = window.localStorage.getItem(App.WEB_URL_CACHE_KEY);
       if (cached) this.setState({ webUrl: cached });
-      const token = await acquireGraphToken(user);
       const res = await fetch(
         "https://graph.microsoft.com/v1.0/me/drive?$select=webUrl",
         { headers: { Authorization: `Bearer ${token}` } },
@@ -280,29 +304,12 @@ export default class App extends Component<AppProps, AppState> {
     }
   };
 
-  /** Small globe button in the profile row. */
-  private renderOpenInBrowser() {
-    return (
-      <Button
-        color="light"
-        onClick={() => void this.handleOpenInBrowser()}
-        title="Open OneDrive home in browser"
-      >
-        <Icon>
-          <FaGlobe />
-        </Icon>
-        <span>Open in browser</span>
-      </Button>
-    );
-  }
-
   /** Profile photo (96×96) from Microsoft Graph, cached as a data URL so
    * it shows instantly on restart. Falls back to an initial-letter avatar. */
-  private async loadAvatar(user: AccountInfo): Promise<void> {
+  private async loadAvatar(token: string): Promise<void> {
     try {
       const cached = window.localStorage.getItem(App.AVATAR_CACHE_KEY);
       if (cached) this.setState({ avatar: cached });
-      const token = await acquireGraphToken(user);
       const res = await fetch(
         "https://graph.microsoft.com/v1.0/me/photos/96x96/$value",
         { headers: { Authorization: `Bearer ${token}` } },
@@ -324,11 +331,10 @@ export default class App extends Component<AppProps, AppState> {
 
   /** Human-readable name (displayName) from Graph, cached for instant
    * display on restart. Falls back to the email/UPN. */
-  private async loadProfileName(user: AccountInfo): Promise<void> {
+  private async loadProfileName(token: string): Promise<void> {
     try {
       const cached = window.localStorage.getItem(App.USER_NAME_CACHE_KEY);
       if (cached) this.setState({ userName: cached });
-      const token = await acquireGraphToken(user);
       const res = await fetch(
         "https://graph.microsoft.com/v1.0/me?$select=displayName",
         { headers: { Authorization: `Bearer ${token}` } },
@@ -363,6 +369,11 @@ export default class App extends Component<AppProps, AppState> {
     if (!this.state.user) return;
     this.setState({ authBusy: true, authError: "" });
     await this.stopSyncEngine();
+    // Drop the previous account's cached profile data.
+    window.localStorage.removeItem(App.AVATAR_CACHE_KEY);
+    window.localStorage.removeItem(App.USER_NAME_CACHE_KEY);
+    window.localStorage.removeItem(App.WEB_URL_CACHE_KEY);
+    this.setState({ avatar: null, userName: null, webUrl: null });
     try {
       await signOut(this.state.user);
     } catch (error) {
@@ -373,99 +384,24 @@ export default class App extends Component<AppProps, AppState> {
     }
   };
 
-  /** Avatar: profile photo or an initial-letter fallback. */
-  private renderAvatar() {
-    const initial = (
-      this.state.userName ?? this.state.user?.username ?? "?"
-    ).charAt(0).toUpperCase();
-    if (this.state.avatar) {
-      return (
-        <img
-          src={this.state.avatar}
-          alt="avatar"
-          className="breeze-avatar"
-          referrerPolicy="no-referrer"
-        />
-      );
-    }
-    return (
-      <div className="breeze-avatar breeze-avatar-fallback" aria-label="avatar">
-        {initial}
-      </div>
-    );
-  }
-
   renderMicrosoftAuth() {
     if (this.state.user) {
       return (
         <>
-          {/* Indent the profile row by the sidebar width so it lines up
-              with the file list column instead of hovering over the sidebar. */}
-          <Form.Field
-            style={{ paddingLeft: "calc(64px + 0.75rem)" }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "flex-start",
-                gap: "1.25rem",
-                width: "100%",
-              }}
-            >
-              {this.renderAvatar()}
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "flex-start",
-                  gap: "0.5rem",
-                  minWidth: 0,
-                }}
-              >
-                <div
-                  title={this.state.userName ?? this.state.user.username}
-                  style={{
-                    fontWeight: 600,
-                    fontSize: "1.5em",
-                    color: "var(--breeze-text, #232629)",
-                    maxWidth: "420px",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {this.state.userName ?? this.state.user.username}
-                </div>
-                <Button
-                  color={this.state.syncRunning ? "danger" : "primary"}
-                  onClick={this.handleToggleSync}
-                >
-                  <Icon>
-                    {this.state.syncRunning ? <FaPause /> : <FaPlay />}
-                  </Icon>
-                  <span>{this.state.syncRunning ? "Pause" : "Start"}</span>
-                </Button>
-                {this.renderOpenInBrowser()}
-                <Button
-                  color="light"
-                  onClick={this.handleSignOut}
-                  loading={this.state.authBusy}
-                >
-                  <Icon>
-                    <FaMicrosoft />
-                  </Icon>
-                  <span>Sign out</span>
-                </Button>
-              </div>
-              <SyncFolderPicker
-                  currentView={this.state.currentView}
-                  syncDirs={this.state.syncDirs}
-                  onChoose={() => void this.handleChooseSyncDir()}
-                  onClear={() => void this.handleClearSyncDir()}
-                />
-            </div>
-          </Form.Field>
+          <ProfileRow
+            user={this.state.user}
+            userName={this.state.userName}
+            avatar={this.state.avatar}
+            authBusy={this.state.authBusy}
+            syncRunning={this.state.syncRunning}
+            syncDirs={this.state.syncDirs}
+            currentView={this.state.currentView}
+            onToggleSync={this.handleToggleSync}
+            onSignOut={this.handleSignOut}
+            onOpenInBrowser={() => void this.handleOpenInBrowser()}
+            onChooseSyncDir={() => void this.handleChooseSyncDir()}
+            onClearSyncDir={() => void this.handleClearSyncDir()}
+          />
           <OneDriveBrowser
             user={this.state.user}
             syncRunning={this.state.syncRunning}
@@ -473,6 +409,11 @@ export default class App extends Component<AppProps, AppState> {
             currentView={this.state.currentView}
             onViewChange={(view) => this.setState({ currentView: view })}
           />
+          {this.state.syncError && (
+            <Notification color="danger">
+              Sync error: {this.state.syncError}
+            </Notification>
+          )}
         </>
       );
     }
@@ -537,6 +478,10 @@ export default class App extends Component<AppProps, AppState> {
               </Notification>
             )}
           </div>
+          <StatusBar
+            syncRunning={this.state.syncRunning}
+            current={this.state.syncCurrent}
+          />
         </Section>
       );
     }
