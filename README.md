@@ -2,7 +2,7 @@
 
 A **native Linux OneDrive desktop client** built with Tauri 2 + Preact: browse your OneDrive, and keep any folders on your machine continuously in sync with the cloud — in both directions, with a background engine that reacts to changes within seconds.
 
-At its core it is a full **two-way sync engine** (Rust, background tokio task) with content-hash verified transfers, a durable SQLite task pool, delta-API change monitoring, conflict-safe backups and deletion mirroring — wrapped in a KDE-Breeze-styled file browser. Authentication uses standard Microsoft OAuth (MSAL), so both personal and work/school accounts work.
+At its core it is a full **two-way sync engine** (Rust background task) with content-hash verified transfers, a durable local task pool, delta-API change monitoring, conflict-safe backups and deletion mirroring — wrapped in a KDE-Breeze-styled file browser. Authentication uses standard Microsoft OAuth, so both personal and work/school accounts work.
 
 The development environment runs entirely in Docker containers (no host Rust/Node toolchain needed); the built app is a regular desktop window (Wayland / X11).
 
@@ -10,9 +10,9 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 
 ### Authentication
 
-- **Microsoft sign-in** — MSAL v5 (`@azure/msal-browser`), redirect flow with PKCE against the `common` authority; both personal and work/school accounts. Consent for all scopes happens on the first sign-in.
+- **Microsoft sign-in** — OAuth 2.0 redirect flow with PKCE against the `common` authority; both personal and work/school accounts. Consent for all scopes happens on the first sign-in.
 - **Delegated Graph scopes** — `User.Read`, `Files.ReadWrite`, `Files.ReadWrite.All`, `Sites.ReadWrite.All` (write scopes are required for uploads, `Sites.ReadWrite.All` covers SharePoint-backed shared folders), `offline_access` (refresh tokens for the background engine).
-- **Persistent session** — the MSAL token cache lives in `localStorage` and survives app restarts; without a cached account a cookie-based silent SSO (`ssoSilent`) restores the session without interaction.
+- **Persistent session** — the auth token cache survives app restarts; without a cached account a cookie-based silent single sign-on restores the session without interaction.
 - **Token lifecycle** — silent renewal with a redirect fallback when interaction is required. The sync engine gets fresh tokens hot-swapped: it requests one via the `sync-need-token` event and the frontend also pushes a new token proactively every 45 minutes — no engine restart.
 
 ### File browser
@@ -21,8 +21,8 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 - **Instant "Shared with me"** — right after sign-in the Rust backend rebuilds the shared list in the background and caches it (5 min TTL); the view opens from the cache and refreshes silently when the preload finishes. The JS side keeps its own 5-minute view cache so switching views is instant; the Refresh button bypasses it.
 - **Navigation** — breadcrumbs with per-kind addressing: own-drive folders by path, shared folders by `driveId + itemId`, insight folder stubs via parsed OneDrive-for-Business personal-site URLs (`/personal/{upn}/Documents/…` → `/users/{upn}/drive`).
 - **Search** — *My files*: full-drive search via Graph `search(q='…')`, results are navigable to their containing folder; *Shared with me*: client-side filtering.
-- **Listing details** — folders first, then case-insensitive by name; size/date columns; full-name tooltips on truncated names (custom instant tooltips, no native `title` delay); a "Shared" tag marks shared entries.
-- **Open & save** — any file opens in the *host's* default browser via its `webUrl` (routed through the host `xdg-desktop-portal` over the mounted D-Bus session, with `xdg-open`/`gio` fallbacks), or is saved anywhere with the native "Save as" dialog, streaming the download straight to disk.
+- **Listing details** — folders first, then case-insensitive by name; size/date columns (folders show their `childCount`); full-name tooltips on truncated names (custom instant tooltips, no native `title` delay); a "Shared" tag marks shared entries.
+- **Open & save** — clicking a file that already exists in the sync folder opens the **local copy with the host's default application** (its default editor) — no web redirect; everything else opens in the *host's* default browser via its `webUrl` (routed through the host `xdg-desktop-portal` over the mounted D-Bus session, with `xdg-open`/`gio` fallbacks), or is saved anywhere with the native "Save as" dialog, streaming the download straight to disk.
 - **Local presence** — in folders under sync, a column shows which files already exist on disk; checked with a debounced, batched IPC call for the whole page.
 - **Live refresh** — after every sync pass the current listing re-fetches silently (no spinner, no flicker), so added/deleted files and presence icons stay current while a folder is open.
 - **Debug mode** — `?debug=1` shows per-source item counts (root / direct grants / insights).
@@ -31,21 +31,21 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 
 - **Profile row** — avatar (Graph photo, cached as a data URL), display name, sign-out, and an "Open OneDrive in browser" button (drive `webUrl`, cached).
 - **Sync folder per view** — native directory picker; one target folder for *Private files*, one for *Shared files*, independently set or cleared. Clearing one view stops only that view; the other keeps syncing.
-- **Exclusions** — per-item checkboxes (plus check-all/none on the header), persisted in the Tauri store and hot-pushed to the running engine; applies from the next pass.
+- **Exclusions** — per-item checkboxes (plus check-all/none on the header), persisted locally and hot-pushed to the running engine; applies from the next pass.
 - **Persistent sync state** — the running flag, folder targets and exclusions survive restarts; if sync was running before relaunch, the engine restarts automatically.
 - **Status surfaced** — sync errors appear in a notification banner, "Sync paused: …" is shown while a target folder is missing, and the banner clears itself after a clean pass.
 
-### Sync engine (Rust, background tokio task)
+### Sync engine (Rust background task)
 
 - **Bidirectional** — a download pass walks the remote tree iteratively and fetches changes into the view's folder; an upload pass walks the local tree and pushes files not yet in the manifest.
 - **Content identity** — OneDrive-for-Business QuickXorHash computed locally with the identical algorithm; every transfer is verified against the server-side hash before it is marked synced.
 - **Verified baseline** — the manifest stores the last verified-synced version (`prev_hash`) plus the observed `local_hash`/`remote_hash`; "changed" decisions compare against the baseline, never against timestamps alone.
 - **Uploads** — via chunked upload sessions (5 MiB chunks); an empty placeholder item is created first (a 409 conflict adopts the existing item), and missing remote subfolders are created automatically along the path.
 - **Remote monitoring** — the Graph **delta API** with a persisted `deltaLink` per root (the my-files root and every shared folder root); expired links (HTTP 410) and transient failures fall back to a full walk, **throttling defers the root to the next pass instead** (a walk would deepen the throttle), and a weekly integrity walk self-heals drift.
-- **Durable task pool** — a SQLite table holds one task per file (the newest decision replaces the previous one); tasks survive restarts, are revalidated by content hash before execution, and failed ones retry up to 5 times before surfacing an error.
+- **Durable task pool** — a local database table holds one task per file (the newest decision replaces the previous one); tasks survive restarts, are revalidated by content hash before execution, and failed ones retry up to 5 times before surfacing an error.
 - **Conflict safety** — locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<date>` instead (host + date exactly once, no stacking on repeats).
 - **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; rows outside the current sync folder are scope leftovers and never touch the server.
-- **Instant reaction** — a recursive filesystem watcher (`notify`) bumps the engine epoch within ~1 s; a clean pass picks changes up in ~2–5 s. Status-bar events show the file being scanned/downloaded/uploaded.
+- **Instant reaction** — a recursive filesystem watcher bumps the engine epoch within ~1 s; a clean pass picks changes up in ~2–5 s. Status-bar events show the file being scanned/downloaded/uploaded.
 - **Resilience** — 401 triggers a hot token refresh without an engine restart; throttling (429/503) honors `Retry-After` across up to 4 retries within a request, transient network errors retry once in-request; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
 
 ### UI
@@ -67,7 +67,7 @@ docker compose up
 
 ## How sync works
 
-1. Choose **Sync folder** targets: one for *Private files*, one for *Shared files* (buttons in the profile row; stored in the Tauri store together with exclusions and the running flag).
+1. Choose **Sync folder** targets: one for *Private files*, one for *Shared files* (buttons in the profile row; persisted locally together with exclusions and the running flag).
 2. **Start** launches the Rust engine: downloads land in the per-view folders, new local files are uploaded (placeholder + chunked upload session), local deletions are mirrored when the remote version is unchanged.
 3. Excluding an item (checkbox) removes its local copy (renaming locally modified ones) and deletes it on the server if versions match.
 4. A recursive fs watcher makes new files upload within seconds; passes repeat every 60 s.
