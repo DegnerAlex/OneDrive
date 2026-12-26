@@ -28,7 +28,7 @@ pub(crate) fn file_meta(id: &str, name: &str, size: u64, etag: &str, hash: &str)
 }
 
 /// Serve one children listing with the given items.
-async fn children_mock(server: &MockServer, url_path: &str, items: Vec<Value>) {
+pub(crate) async fn children_mock(server: &MockServer, url_path: &str, items: Vec<Value>) {
     Mock::given(method("GET"))
         .and(path(url_path))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": items })))

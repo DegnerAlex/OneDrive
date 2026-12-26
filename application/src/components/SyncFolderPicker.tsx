@@ -45,8 +45,8 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
 
   private displayName(): string {
     return this.props.currentView === "my-files"
-      ? "Private files"
-      : "Shared files";
+      ? "My files"
+      : "Shared with me";
   }
 
   private viewIcon() {

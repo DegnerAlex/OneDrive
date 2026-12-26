@@ -357,9 +357,13 @@ async fn reconcile_exclusions<R: tauri::Runtime>(ctx: &mut SyncContext<'_, R>) -
     }
 
     // 4) excluded folders whose local directory still exists but whose
-    // manifest rows are already gone (interrupted cleanup): delete the
-    // leftover copies directly by the recorded path. User-modified files
-    // are still kept under marked backup names by remove_local_tree.
+    // manifest rows are already gone (interrupted cleanup): the copies
+    // are row-less, so `remove_local_tree` would keep them all. Classify
+    // against the SERVER instead (delete_synced): names+sizes that match
+    // the server children are engine copies → deleted; local-only files
+    // (user content, backups) are untouched. The leftover item is looked
+    // up on the main drive; shared-drive leftovers fail the listing and
+    // stay (a duplicate upload is preferable to deleting user content).
     for id in &current {
         let Some(raw) = state_get(ctx.conn, &format!("exclpath:{id}")) else {
             continue;
@@ -372,8 +376,19 @@ async fn reconcile_exclusions<R: tauri::Runtime>(ctx: &mut SyncContext<'_, R>) -
         };
         let leftover = PathBuf::from(local);
         if tokio::fs::metadata(&leftover).await.is_ok() {
-            info!("exclusions: removing leftover local copies of an excluded folder: {local}");
-            let _ = remove_local_tree(ctx.conn, &leftover).await;
+            info!("exclusions: cleaning leftover local copies of an excluded folder: {local}");
+            if let Err(e) = delete_synced(
+                ctx,
+                &DriveRef::Me,
+                Some(id),
+                None,
+                true,
+                &leftover,
+            )
+            .await
+            {
+                warn!("exclusions: leftover cleanup failed for {local}: {e}");
+            }
         }
     }
 
@@ -392,6 +407,16 @@ async fn run_pass<R: tauri::Runtime>(
     dirs_snapshot: &SyncDirsConfig,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
+    // Stale download temporaries first: a killed previous run left
+    // `*.part` files that nothing else would ever delete.
+    let sync_dirs: Vec<String> = [
+        dirs_snapshot.my_files_dir.clone(),
+        dirs_snapshot.shared_with_me_dir.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    cleanup_part_files(&sync_dirs).await;
     // Renames FIRST: a watcher Remove event for the old path is part of
     // a rename pair — it must be claimed before tombstone resolution
     // would treat it as a user deletion.

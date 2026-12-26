@@ -21,14 +21,14 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 - **Navigation** — breadcrumbs everywhere: your own folders by path; shared folders and Teams/SharePoint content jump straight to the right place, even when a share points deep inside someone else's OneDrive.
 - **Search** — *My files*: full-drive search whose results open the containing folder; *Shared with me*: instant filtering of the current list.
 - **Listing details** — folders first, then case-insensitive by name; size and date columns (folders show how many items they contain); full-name tooltips on truncated names appear instantly, without the browser's native delay; a "Shared" tag marks shared entries.
-- **Open & save** — clicking a file that already exists in the sync folder opens the **local copy in the host's default application** — no web redirect. Everything else opens in your default browser, or can be saved anywhere with the native "Save as" dialog while the download streams straight to disk.
+- **Open & save** — clicking a file that already exists in the sync folder opens the **local copy in the OS default application** (`gio open` → `xdg-open` → `kde-open`; in the container dev build the open is bridged through the host xdg-desktop-portal with bind-mount path translation, falling back to the web URL when the host portal can't open files) — no web redirect. Everything else opens in your default browser, or can be saved anywhere with the native "Save as" dialog while the download streams straight to disk.
 - **Local presence** — in folders under sync, a column shows which files already exist on disk.
 - **Live refresh** — after every sync pass the current listing refreshes silently, with no spinner and no flicker: new, deleted and freshly downloaded files appear while a folder is open.
 
 ### Profile & settings
 
 - **Profile row** — your avatar and display name, sign-out, and an "Open OneDrive in browser" button.
-- **Sync folder per view** — a native directory picker: one target folder for *Private files*, one for *Shared files*, set or cleared independently. Clearing one view stops only that view; the other keeps syncing.
+- **Sync folder per view** — a native directory picker: one target folder for *My files*, one for *Shared with me*, set or cleared independently. Clearing one view stops only that view; the other keeps syncing.
 - **Exclusions** — per-item switches (plus check-all/none on the header), persisted locally and applied by the running engine from the next pass.
 - **Persistent sync state** — the running flag, folder targets and exclusions survive restarts; if sync was running before relaunch, the engine restarts automatically.
 - **Status surfaced** — sync errors appear in a notification banner, "Sync paused: …" is shown while a target folder is missing, and the banner clears itself after a clean pass.
@@ -60,7 +60,7 @@ docker compose up
 
 ## How sync works
 
-1. Choose **Sync folder** targets: one for *Private files*, one for *Shared files* (buttons in the profile row; persisted locally together with exclusions and the running flag).
+1. Choose **Sync folder** targets: one for *My files*, one for *Shared with me* (buttons in the profile row; persisted locally together with exclusions and the running flag).
 2. **Start** launches the Rust engine: downloads land in the per-view folders, new local files are uploaded (placeholder + chunked upload session), local deletions are mirrored when the remote version is unchanged.
 3. Excluding an item (checkbox) removes its local copy (renaming locally modified ones) and deletes it on the server if versions match.
 4. A recursive fs watcher makes new files upload within seconds; passes repeat every 60 s.
@@ -222,36 +222,6 @@ stateDiagram-v2
 - `chrono` — date/time handling
 - `quickxorhash` — QuickXorHash (OneDrive for Business content identity)
 - `log` — logging facade
-
-## Release verification checklist (real OneDrive)
-
-Run `docker compose up` against a real tenant and walk the matrix —
-these are the scenarios the automated mock-Graph test suite
-(`cargo test --lib`) covers deterministically:
-
-1. **First sync** — choose both sync folders, start sync: the manifest
-   is seeded, all remote files download, a deltaLink is stored.
-2. **No-op pass** — wait for the next pass with no changes: nothing
-   re-uploads or re-downloads.
-3. **Web-side edit** — edit a file on onedrive.com: the local copy is
-   refreshed in place within a pass.
-4. **Local edit** — edit a synced file locally: the new version uploads.
-5. **Conflict** — edit the same file locally AND on the web: the local
-   copy is kept as `name.<hostname>.<date>.ext` (host + date exactly
-   once, no stacking on repeats), the web version takes the original
-   name, and a notification appears.
-6. **Local delete (unchanged remote)** — delete a file locally: the
-   server copy is removed too.
-7. **Local delete (changed remote)** — delete a file locally after
-   editing it on the web: the server content is restored locally and a
-   notification explains why.
-8. **Remote delete** — delete a file on the web: an untouched local
-   copy disappears; a locally modified copy is kept as a marked backup.
-9. **Full re-sync** — press "Full re-sync": every sync table
-   (`manifest`, `tasks`, `hash_history`, `state`) is cleared and
-   rebuilt from a two-sided walk.
-10. **Restart recovery** — queue work (e.g. a large upload), kill the
-    app mid-pass, restart: pending tasks resume from the sqlite pool.
 
 ## License
 

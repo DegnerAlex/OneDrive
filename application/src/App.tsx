@@ -339,7 +339,7 @@ export default class App extends Component<AppProps, AppState> {
         directory: true,
         multiple: false,
         title: `Choose sync folder — ${
-          view === "my-files" ? "Private files" : "Shared files"
+          view === "my-files" ? "My files" : "Shared with me"
         }`,
       });
       if (typeof selected === "string") {

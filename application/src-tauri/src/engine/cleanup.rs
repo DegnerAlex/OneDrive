@@ -93,15 +93,14 @@ pub(crate) async fn remove_local_tree(
     conn: &Arc<StdMutex<rusqlite::Connection>>,
     target: &Path,
 ) -> Result<(), String> {
-    let target_str = target.to_string_lossy().to_string();
-    // Drop rows FIRST — the invariant: a local file is deleted only
-    // after its manifest row is gone.
-    manifest_delete_subtree(conn, &target_str);
-
-    // Walk the local tree, deepest entries first.
+    // Walk the local tree and classify BEFORE dropping rows: a file
+    // with a manifest row is a synced copy (engine-owned), a file
+    // without one is either a modified-copy backup or NEVER-SYNCED
+    // user content — both must survive (a remotely deleted folder must
+    // not destroy content that never reached the server).
     let mut stack: Vec<PathBuf> = vec![target.to_path_buf()];
     let mut dirs: Vec<PathBuf> = vec![target.to_path_buf()];
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut synced: Vec<PathBuf> = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
             continue;
@@ -111,24 +110,21 @@ pub(crate) async fn remove_local_tree(
             if p.is_dir() {
                 dirs.push(p.clone());
                 stack.push(p);
-            } else {
-                files.push(p);
+            } else if manifest_by_local_path(conn, &p).is_some() {
+                synced.push(p);
             }
         }
     }
-    for file in &files {
-        let name = file
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if is_modified_copy(&name) {
-            continue; // keep user-modified backups
-        }
+    // Drop rows FIRST — the invariant: a local file is deleted only
+    // after its manifest row is gone.
+    let target_str = target.to_string_lossy().to_string();
+    manifest_delete_subtree(conn, &target_str);
+    for file in &synced {
         let _ = tokio::fs::remove_file(file).await;
     }
     dirs.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
     for d in &dirs {
-        let _ = tokio::fs::remove_dir(d).await;
+        let _ = tokio::fs::remove_dir(d).await; // fails harmlessly while kept files remain
     }
     Ok(())
 }
@@ -200,4 +196,31 @@ pub(crate) async fn delete_synced<R: tauri::Runtime>(
         let _ = tokio::fs::remove_dir(&d).await;
     }
     Ok(())
+}
+
+/// Remove stale download temporaries (`*.part`) left behind by a killed
+/// process (req. safety-3): analyze skips them and the watcher ignores
+/// them, so nothing else would ever delete them. Passes are sequential,
+/// so at pass start no `.part` can belong to a live transfer — every
+/// one found is stale by definition.
+pub(crate) async fn cleanup_part_files(dirs: &[String]) {
+    for dir in dirs {
+        let mut stack: Vec<PathBuf> = vec![PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            let Ok(mut entries) = tokio::fs::read_dir(&d).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let p = entry.path();
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if p.to_string_lossy().ends_with(".part") {
+                    let _ = tokio::fs::remove_file(&p).await;
+                }
+            }
+        }
+    }
 }

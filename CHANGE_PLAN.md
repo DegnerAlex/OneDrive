@@ -1,3 +1,73 @@
+# Change Plan: Sync Algorithm Test Plan (coverage for run_pass, folders, upload machinery)
+
+Source request: user — *"проанализируй какие тесты необходимо добавить
+для проверки алгоритма синхронизации"* → analysis done; user approved
+recording as a plan and implementing.
+
+Status: **APPLIED** — 13 new tests + 2 code fixes surfaced by the
+analysis (stale `.part` cleanup; `remove_local_tree` keeps unsynced
+user files). 78/78 green.
+
+## T0. Stale `.part` cleanup — code fix + test (was a real gap)
+A process killed mid-download leaves `<name>.download-*.part` in the
+sync folder forever: analyze skips them, the watcher ignores them —
+nobody deletes them.
+
+Fix: at pass start, before any analyze, remove every `*.part` FILE
+under the configured sync dirs (passes are sequential, so no temp can
+belong to a live transfer at that moment). The watcher already filters
+`.part` events, so the cleanup produces no tombstones.
+
+## T1. Full-pass convergence (run_pass end-to-end)
+- `full_pass_converges_conflict_in_one_pass` — web edit + local edit of
+  one file in a single `run_pass`: conflict backup created, remote
+  version downloaded, the redundant upload task (queued by the local
+  analyze before the download landed) is dropped by the existing
+  verified-row revalidation; deltaLink stored.
+- `rename_claimed_before_tombstone_in_full_pass` — a rename pair AND
+  the watcher's Remove event for the old path in the same pass: the
+  rename phase wins, the server is PATCHed, never DELETEd.
+
+## T2. Folder tombstones end-to-end
+- `local_folder_delete_mirrors_to_server` — folder deleted locally →
+  tombstone → server DELETE (unchanged remote) → subtree rows gone.
+- `remote_folder_removal_keeps_modified_and_unsynced_files` — `@removed`
+  folder → `remove_local_tree`: synced copies deleted, modified copies
+  AND never-synced user files kept (rows dropped first, so the
+  classification happens before the drop).
+- `recreated_folder_at_tombstone_is_reconciled` — a directory present
+  at a folder tombstone path → presence-wins: no server deletion, rows
+  and files stay.
+
+## T3. Folder rename
+- `folder_rename_rewrites_subtree_rows_and_patches_server` — the folder
+  row and all child rows get the new local paths and rel-path prefixes;
+  children are not re-uploaded; no delete+re-upload.
+
+## T4. Upload machinery
+- `nested_local_upload_creates_missing_folders` — `a/b/c.txt` with no
+  rows: FolderResolver lists and creates each missing folder server-side,
+  then uploads into the deepest one.
+- `upload_adopts_existing_item_on_409` — the placeholder POST conflicts →
+  the existing remote item is adopted (no duplicate file).
+- `empty_file_upload_creates_placeholder_without_session` — a 0-byte
+  file gets a placeholder and a verified baseline WITHOUT an upload
+  session.
+- `upload_task_dropped_when_local_file_vanished` — the file disappeared
+  between analyze and execute: the task leaves the pool, no request.
+
+## T5. Sweeps and shared view (P2)
+- `sweep_respects_per_row_throttle` — a row checked less than 5 minutes
+  ago is skipped (no requests).
+- `shared_top_level_local_edit_with_remote_change_is_a_conflict` — the
+  top-level shared file decision branches.
+
+## Out of scope / accepted as covered
+- Delta no-op second pass (`first_sync_seeds_manifest_then_delta_pass_is_a_noop`
+  already covers it), retry-cap and pool ordering (covered), rename to
+  an occupied name and rename-then-edit (P3), manifest schema migration
+  (P3), known-vector QuickXorHash (round-trip consistency suffices).
+
 # Change Plan: Safety Revision 2 (remaining data-safety windows)
 
 Source request: user — repeat safety analysis after Revision 1; user

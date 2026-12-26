@@ -7,7 +7,7 @@ use crate::task::pool_all;
 use crate::task::pool_count;
 use serde_json::json;
 use crate::components::graph::set_graph_base_for_test;
-use crate::engine::mock_graph::{content_mock, file_meta};
+use crate::engine::mock_graph::{children_mock, content_mock, file_meta};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -560,18 +560,30 @@ fn hash_history_dies_with_the_manifest_row() {
 // -----------------------------------------------------------------
 
 /// An excluded folder whose manifest rows are ALREADY GONE (an
-/// earlier cleanup that was interrupted between dropping the rows
-/// and deleting the files) must still have its leftover local
-/// copies removed — by the recorded subtree path, not by rows.
+/// earlier cleanup that was interrupted between dropping the rows and
+/// deleting the files): the leftover copies are row-less, so the
+/// cleanup classifies them against the SERVER children — a name+size
+/// match is an engine copy (deleted); local-only content (user files,
+/// modified-copy backups) is untouched.
 #[tokio::test]
 async fn reconcile_cleans_orphaned_files_of_excluded_folder() {
     let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let copy_hash = crate::hash::quickxor_b64(b"synced copy");
+    children_mock(
+        &server,
+        "/me/drive/items/item-folder/children",
+        vec![file_meta("c1", "synced.txt", 11, "e1", &copy_hash)],
+    )
+    .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
     let mut env = test_env("reconcile-orphan");
     let conn = env.conn.clone();
     let dir = env.dir.clone();
+    let host = current_host();
 
     // Excluded folder, recorded by a full walk…
-    let host = current_host();
     let folder_id = "item-folder".to_string();
     *env.excluded.lock().unwrap_or_else(|p| p.into_inner()) = vec![folder_id.clone()];
     state_set(
@@ -583,30 +595,32 @@ async fn reconcile_cleans_orphaned_files_of_excluded_folder() {
         })
         .to_string(),
     );
-    // …but its manifest rows are gone while the synced copies remain.
+    // …but its manifest rows are gone while the copies remain.
     let orphaned = dir.join("excluded-folder");
     std::fs::create_dir_all(orphaned.join("sub")).unwrap();
     std::fs::write(orphaned.join("synced.txt"), b"synced copy").unwrap();
     let backup_name = format!("edited.{host}.2026-12-26_10-00-00.txt");
     std::fs::write(orphaned.join(&backup_name), b"user edit kept as backup").unwrap();
+    // A never-synced user file — no server counterpart either.
+    std::fs::write(orphaned.join("mine.txt"), b"my own content").unwrap();
 
     let mut ctx = ctx_of(app.handle(), &mut env).await;
     reconcile_exclusions(&mut ctx).await;
 
     assert!(
         !orphaned.join("synced.txt").exists(),
-        "the synced copy must be removed"
+        "the orphaned engine copy must be removed (server-matched)"
     );
     assert!(
         orphaned.join(&backup_name).exists(),
         "user-modified copies are still kept under their marked names"
     );
-    // The folder itself stays: it still holds the user's backup copy
-    // (an emptied excluded folder WOULD be removed by this path).
     assert!(
-        orphaned.exists(),
-        "the dir is kept while it holds the backup"
+        orphaned.join("mine.txt").exists(),
+        "never-synced user files are never deleted"
     );
+    // The folder itself stays: it still holds the user's content.
+    assert!(orphaned.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1529,5 +1543,888 @@ async fn shared_root_file_edit_is_uploaded() {
             && !tasks.iter().any(|t| t.file_key.contains("stray")),
         "unsynced top-level files are not uploaded"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test Plan: T0 stale .part cleanup, T2 folder tombstones, T3 folder
+// rename, T5 sweep throttle
+// ---------------------------------------------------------------------------
+
+/// T0: a process killed mid-download leaves `*.part` files behind;
+/// nothing else deletes them. The pass-start cleanup removes every
+/// `.part` under the sync dirs and nothing else.
+#[tokio::test]
+async fn stale_part_files_are_cleaned_at_pass_start() {
+    let dir = temp_dir("part-cleanup");
+    let nested = dir.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(dir.join("doc.txt.download-123-0.part"), b"partial").unwrap();
+    std::fs::write(nested.join("x.download-1-2.part"), b"partial").unwrap();
+    std::fs::write(dir.join("real.txt"), b"keep me").unwrap();
+    std::fs::write(dir.join("plain.part-looks-like"), b"keep me too").unwrap();
+
+    cleanup_part_files(&[dir.to_string_lossy().to_string()]).await;
+
+    assert!(!dir.join("doc.txt.download-123-0.part").exists());
+    assert!(!nested.join("x.download-1-2.part").exists());
+    assert!(dir.join("real.txt").exists());
+    assert!(dir.join("plain.part-looks-like").exists(), "not a .part suffix");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T2: deleting a FOLDER locally mirrors to the server (unchanged
+/// remote) and drops the whole subtree of manifest rows.
+#[tokio::test]
+async fn local_folder_delete_mirrors_to_server() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let meta = json!({
+        "id": "f1", "name": "gone", "folder": { "childCount": 1 },
+        "eTag": "e1", "cTag": "c-e1"
+    });
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(meta))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("folder-tombstone");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The folder (and everything inside) is gone locally; rows remain.
+    let folder = dir.join("gone");
+    let row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "gone".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "folder".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 0,
+        local_mtime_ms: 0,
+        local_path: folder.to_string_lossy().to_string(),
+        local_hash: None,
+        remote_hash: None,
+        prev_hash: None,
+    };
+    manifest_upsert_file(&conn, &row);
+    let child = ManifestRow {
+        item_key: "f2".into(),
+        view: "my-files".into(),
+        rel_path: "gone/a.txt".into(),
+        item_id: "f2".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 10,
+        local_mtime_ms: 0,
+        local_path: folder.join("a.txt").to_string_lossy().to_string(),
+        local_hash: None,
+        remote_hash: None,
+        prev_hash: None,
+    };
+    manifest_upsert_file(&conn, &child);
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(folder.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_tombstones(&mut ctx).await.unwrap();
+
+    assert!(manifest_by_item_key(&conn, "f1").is_none());
+    assert!(manifest_by_item_key(&conn, "f2").is_none(), "subtree rows die with the folder");
+    assert!(env.tombstones.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T2 (presence-wins for folders): content re-created at a folder
+/// tombstone path — nothing is deleted anywhere, the row stays for the
+/// analyze/sweep phases to reconcile.
+#[tokio::test]
+async fn recreated_folder_at_tombstone_is_reconciled() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("folder-recreated");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The folder EXISTS again with fresh user content.
+    let folder = dir.join("gone");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("new.txt"), b"fresh user content").unwrap();
+    let mut row = synced_file_row("my-files", "f1", "gone", &folder);
+    row.kind = "folder".into();
+    row.ctag = Some("c-e1".into());
+    row.etag = Some("e1".into());
+    row.local_mtime_ms = 0;
+    manifest_upsert_file(&conn, &row);
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(folder.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_tombstones(&mut ctx).await.unwrap();
+
+    assert_eq!(
+        std::fs::read(folder.join("new.txt")).unwrap(),
+        b"fresh user content",
+        "the re-created folder and its content must survive"
+    );
+    assert!(manifest_by_item_key(&conn, "f1").is_some(), "the row stays for reconciliation");
+    assert!(env.tombstones.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T2: a remotely deleted folder clears the local SYNCED copies but
+/// keeps modified-copy backups AND never-synced user files (the folder
+/// stays while it holds them).
+#[tokio::test]
+async fn remote_folder_removal_keeps_modified_and_unsynced_files() {
+    let app = tauri::test::mock_app();
+    let mut env = test_env("remote-folder-removed");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+    let host = current_host();
+
+    let folder = dir.join("gone");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("synced.txt"), b"synced content").unwrap();
+    let backup = format!("edit.{host}.2026-12-26_10-00-00.txt");
+    std::fs::write(folder.join(&backup), b"local edit").unwrap();
+    std::fs::write(folder.join("mine.txt"), b"never synced").unwrap();
+
+    let mut row = synced_file_row("my-files", "f1", "gone", &folder);
+    row.kind = "folder".into();
+    row.ctag = Some("c-f1".into());
+    manifest_upsert_file(&conn, &row);
+    let child = synced_file_row("my-files", "f2", "gone/synced.txt", &folder.join("synced.txt"));
+    manifest_upsert_file(&conn, &child);
+
+    // The @removed flow: a RemoveLocal task for the folder.
+    let task = SyncTask::new(
+        "f1".to_string(),
+        TaskKind::RemoveLocal,
+        json!({ "target": folder.to_string_lossy(), "folder": true }),
+        "remote-removed",
+    );
+    pool_put(&conn, &task);
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    execute_task_pool(&mut ctx).await.unwrap();
+
+    assert!(!folder.join("synced.txt").exists(), "the synced copy goes with the folder");
+    assert!(
+        folder.join(&backup).exists(),
+        "modified-copy backups are kept"
+    );
+    assert!(
+        folder.join("mine.txt").exists(),
+        "never-synced user files survive a remote folder deletion"
+    );
+    assert!(folder.exists(), "the folder stays while it holds user content");
+    assert!(
+        manifest_by_item_key(&conn, "f1").is_none()
+            && manifest_by_item_key(&conn, "f2").is_none(),
+        "subtree rows are gone"
+    );
+    assert_eq!(pool_count(&conn), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T3: renaming a FOLDER patches the server once and rewrites the
+/// whole subtree of rows (paths and rel prefixes); children are not
+/// re-uploaded.
+#[tokio::test]
+async fn folder_rename_rewrites_subtree_rows_and_patches_server() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "f1" })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("folder-rename");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let old = dir.join("old");
+    let new = dir.join("new");
+    std::fs::create_dir_all(new.join("sub")).unwrap();
+    std::fs::write(new.join("a.txt"), b"aaa").unwrap();
+    std::fs::write(new.join("sub").join("b.txt"), b"bbb").unwrap();
+
+    let mut folder = synced_file_row("my-files", "f1", "old", &new);
+    folder.kind = "folder".into();
+    folder.local_path = old.to_string_lossy().to_string();
+    folder.local_mtime_ms = 0;
+    manifest_upsert_file(&conn, &folder);
+    let mut a = synced_file_row("my-files", "f2", "old/a.txt", &new.join("a.txt"));
+    a.local_path = old.join("a.txt").to_string_lossy().to_string();
+    manifest_upsert_file(&conn, &a);
+    let mut b = synced_file_row("my-files", "f3", "old/sub/b.txt", &new.join("sub").join("b.txt"));
+    b.local_path = old.join("sub").join("b.txt").to_string_lossy().to_string();
+    manifest_upsert_file(&conn, &b);
+
+    env.renames.lock().unwrap().insert(
+        old.to_string_lossy().to_string(),
+        new.to_string_lossy().to_string(),
+    );
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(old.to_string_lossy().to_string(), now_ms());
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    process_renames(&mut ctx).await.unwrap();
+
+    let f1 = manifest_by_item_key(&conn, "f1").unwrap();
+    assert_eq!(f1.local_path, new.to_string_lossy());
+    assert_eq!(f1.rel_path, "new");
+    let f2 = manifest_by_item_key(&conn, "f2").unwrap();
+    assert_eq!(f2.local_path, new.join("a.txt").to_string_lossy());
+    assert_eq!(f2.rel_path, "new/a.txt");
+    let f3 = manifest_by_item_key(&conn, "f3").unwrap();
+    assert_eq!(f3.local_path, new.join("sub").join("b.txt").to_string_lossy());
+    assert_eq!(f3.rel_path, "new/sub/b.txt");
+    assert!(pool_all(&conn).is_empty(), "children are not re-uploaded");
+    assert!(env.tombstones.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T5: a row checked less than 5 minutes ago is skipped by the sweep —
+/// no request, no restore task, the row stays until its slot expires.
+#[tokio::test]
+async fn sweep_respects_per_row_throttle() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    // If the throttle were ignored, the sweep would fetch meta and,
+    // finding a changed remote, enqueue a RESTORE task.
+    let meta = file_meta("f1", "throttled.txt", 10, "e2", &crate::hash::quickxor_b64(b"changed!!"));
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(meta))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("sweep-throttle");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // The file is missing locally (sweep premise), row remains.
+    let row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "throttled.txt".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 10,
+        local_mtime_ms: 1000,
+        local_path: dir.join("throttled.txt").to_string_lossy().to_string(),
+        local_hash: None,
+        remote_hash: None,
+        prev_hash: None,
+    };
+    manifest_upsert_file(&conn, &row);
+    // Checked seconds ago → inside the 5-minute slot.
+    env.last_checked.insert("f1".to_string(), now_ms() - 1000);
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    sweep_remote_deletions(&mut ctx, "my-files", Some(dir.to_str().unwrap())).await
+        .unwrap();
+
+    assert!(manifest_by_item_key(&conn, "f1").is_some(), "the row survives the throttled check");
+    assert!(pool_all(&conn).is_empty(), "no restore task was enqueued");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test Plan: T1 run_pass convergence, T4 upload machinery
+// ---------------------------------------------------------------------------
+
+/// T1: a full pass — remote changed AND locally modified in the same
+/// pass. The remote analyze queues a conflict download, the local
+/// analyze sees the queued task and does not replace it with an upload;
+/// the executor backs the local copy up and fetches the web version.
+/// The redundant upload never reaches the server, the deltaLink lands.
+#[tokio::test]
+async fn full_pass_converges_conflict_in_one_pass() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let web_hash = crate::hash::quickxor_b64(b"web version!!");
+    let mut remote_meta = file_meta("f1", "doc.txt", 13, "e2", &web_hash);
+    remote_meta["parentReference"] = json!({ "path": "/drive/root:" });
+    // Initial delta enumeration: one changed file + a deltaLink.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [remote_meta],
+            "@odata.deltaLink": format!("{}/me/drive/root/delta/link-1", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    content_mock(&server, "f1", b"web version!!").await;
+    // Drive root id for the local-walk root.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "root" })))
+        .mount(&server)
+        .await;
+    // The shared view is empty.
+    Mock::given(method("GET"))
+        .and(path("/me/drive/sharedWithMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/insights/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    // No stray server deletions, no unexpected upload sessions.
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/f1/createUploadSession"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("full-pass-conflict");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+    let shared_dir = dir.join("shared");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    // Local copy, modified after the last sync (row's mtime is stale).
+    let target = dir.join("doc.txt");
+    std::fs::write(&target, b"local edit!!").unwrap();
+    let baseline_hash = crate::hash::quickxor_b64(b"baseline!");
+    let row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "doc.txt".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: 9,
+        local_mtime_ms: 1000,
+        local_path: target.to_string_lossy().to_string(),
+        local_hash: Some(baseline_hash.clone()),
+        prev_hash: Some(baseline_hash.clone()),
+        remote_hash: Some(baseline_hash.clone()),
+    };
+    manifest_upsert_file(&conn, &row);
+
+    let dirs = SyncDirsConfig {
+        my_files_dir: Some(dir.to_string_lossy().to_string()),
+        shared_with_me_dir: Some(shared_dir.to_string_lossy().to_string()),
+    };
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    run_pass(&mut ctx, &dirs).await.unwrap();
+
+    // The web version takes the original name…
+    assert_eq!(std::fs::read(&target).unwrap(), b"web version!!");
+    // …the local edit is preserved as a marked backup…
+    let host = current_host();
+    let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("doc.{host}."))
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "one conflict backup: {backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"local edit!!");
+    // …the row is verified against the web version…
+    let row = manifest_by_item_key(&conn, "f1").unwrap();
+    assert_eq!(row.prev_hash.as_deref(), Some(web_hash.as_str()));
+    // …the pool is drained, and the delta link is stored.
+    assert!(pool_all(&conn).is_empty(), "no upload was made for the conflict file");
+    assert!(state_get(&conn, "delta:me").is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T1: a rename pair AND the watcher's Remove event for the old path
+/// arrive in the same pass — the rename phase claims both: one server
+/// PATCH, no deletion, no re-upload.
+#[tokio::test]
+async fn rename_claimed_before_tombstone_in_full_pass() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let mut new_meta = file_meta("f1", "new.txt", 8, "e1", &crate::hash::quickxor_b64(b"content!"));
+    new_meta["parentReference"] = json!({ "path": "/drive/root:" });
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [new_meta],
+            "@odata.deltaLink": "http://delta-link"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "root" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/drive/items/f1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "f1" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/sharedWithMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/insights/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("full-pass-rename");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+    let shared_dir = dir.join("shared");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    // The renamed file on disk; the row still points at the old path.
+    let old = dir.join("old.txt");
+    let new = dir.join("new.txt");
+    std::fs::write(&new, b"content!").unwrap();
+    let meta = std::fs::metadata(&new).unwrap();
+    let hash = crate::hash::local_hash(&new).unwrap();
+    let row = ManifestRow {
+        item_key: "f1".into(),
+        view: "my-files".into(),
+        rel_path: "old.txt".into(),
+        item_id: "f1".into(),
+        drive_ref: "me".into(),
+        kind: "file".into(),
+        etag: Some("e1".into()),
+        ctag: Some("c-e1".into()),
+        size: meta.len() as i64,
+        local_mtime_ms: mtime_ms_of(&meta).unwrap(),
+        local_path: old.to_string_lossy().to_string(),
+        local_hash: Some(hash.clone()),
+        prev_hash: Some(hash.clone()),
+        remote_hash: Some(hash.clone()),
+    };
+    manifest_upsert_file(&conn, &row);
+
+    env.renames.lock().unwrap().insert(
+        old.to_string_lossy().to_string(),
+        new.to_string_lossy().to_string(),
+    );
+    env.tombstones
+        .lock()
+        .unwrap()
+        .insert(old.to_string_lossy().to_string(), now_ms());
+
+    let dirs = SyncDirsConfig {
+        my_files_dir: Some(dir.to_string_lossy().to_string()),
+        shared_with_me_dir: Some(shared_dir.to_string_lossy().to_string()),
+    };
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    run_pass(&mut ctx, &dirs).await.unwrap();
+
+    let row = manifest_by_item_key(&conn, "f1").unwrap();
+    assert_eq!(row.local_path, new.to_string_lossy());
+    assert_eq!(row.rel_path, "new.txt");
+    assert!(
+        pool_all(&conn).is_empty(),
+        "the renamed content is not re-uploaded"
+    );
+    assert!(state_get(&conn, "delta:me").is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T4: uploading a deeply nested new file creates every missing folder
+/// along the path (two folder creations) before the content upload.
+#[tokio::test]
+async fn nested_local_upload_creates_missing_folders() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let local_hash = crate::hash::quickxor_b64(b"nested content");
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/root/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/root/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "fa", "name": "a", "folder": {}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/fa/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/fa/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "fb", "name": "b", "folder": {}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/fb/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/fb/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "fc", "name": "c.txt", "file": {},
+            "eTag": "e1", "cTag": "c-e1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/fc/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uploadUrl": format!("{}/upload-session", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload-session"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "eTag": "e2", "cTag": "c-e2",
+            "file": { "hashes": { "quickXorHash": local_hash } }
+        })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let env = test_env("nested-upload");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let file = dir.join("a").join("b").join("c.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"nested content").unwrap();
+    let size = std::fs::metadata(&file).unwrap().len();
+
+    let task = SyncTask::new(
+        "path:a/b/c.txt".to_string(),
+        TaskKind::UploadFile,
+        json!({
+            "view": "my-files",
+            "drive_tag": "me",
+            "rel_path": "a/b/c.txt",
+            "local_path": file.to_string_lossy(),
+            "parent_rel": "a/b",
+            "rel_root": "",
+            "root_item_id": "root",
+            "file_name": "c.txt",
+            "size": size,
+            "mtime_ms": 0,
+            "item_id": null,
+        }),
+        "local-new",
+    );
+
+    run_upload_task(
+        "fake-token".to_string(),
+        conn.clone(),
+        env.running.clone(),
+        app.handle().clone(),
+        task,
+    )
+    .await
+    .unwrap();
+
+    let row = manifest_by_item_key(&conn, "fc").unwrap();
+    assert_eq!(row.item_id, "fc");
+    assert_eq!(row.rel_path, "a/b/c.txt");
+    assert_eq!(row.prev_hash.as_deref(), Some(local_hash.as_str()));
+    assert!(pool_count(&conn) == 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T4: a placeholder creation conflict (409) adopts the EXISTING remote
+/// item instead of duplicating it.
+#[tokio::test]
+async fn upload_adopts_existing_item_on_409() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let local_hash = crate::hash::quickxor_b64(b"the upload");
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/root/children"))
+        .respond_with(ResponseTemplate::new(409))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/root/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [file_meta("existing", "file.txt", 10, "e1",
+                &crate::hash::quickxor_b64(b"other bytes"))]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/existing/createUploadSession"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uploadUrl": format!("{}/upload-session", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload-session"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "eTag": "e2", "cTag": "c-e2",
+            "file": { "hashes": { "quickXorHash": local_hash } }
+        })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let env = test_env("adopt-409");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let file = dir.join("file.txt");
+    std::fs::write(&file, b"the upload").unwrap();
+    let size = std::fs::metadata(&file).unwrap().len();
+
+    let task = SyncTask::new(
+        "path:file.txt".to_string(),
+        TaskKind::UploadFile,
+        json!({
+            "view": "my-files",
+            "drive_tag": "me",
+            "rel_path": "file.txt",
+            "local_path": file.to_string_lossy(),
+            "parent_rel": "",
+            "rel_root": "",
+            "root_item_id": "root",
+            "file_name": "file.txt",
+            "size": size,
+            "mtime_ms": 0,
+            "item_id": null,
+        }),
+        "local-new",
+    );
+
+    run_upload_task(
+        "fake-token".to_string(),
+        conn.clone(),
+        env.running.clone(),
+        app.handle().clone(),
+        task,
+    )
+    .await
+    .unwrap();
+
+    let row = manifest_by_item_key(&conn, "existing").unwrap();
+    assert_eq!(row.item_id, "existing", "the existing item was adopted");
+    assert_eq!(row.prev_hash.as_deref(), Some(local_hash.as_str()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T4: an EMPTY file uploads through a placeholder only — no upload
+/// session is ever created — and still gets a verified baseline.
+#[tokio::test]
+async fn empty_file_upload_creates_placeholder_without_session() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/root/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "pe", "name": "empty.txt", "file": {},
+            "eTag": "e1", "cTag": "c-e1"
+        })))
+        .mount(&server)
+        .await;
+    // The session endpoint FAILS: a 0-byte upload must never touch it.
+    Mock::given(method("POST"))
+        .and(path("/me/drive/items/pe/createUploadSession"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let env = test_env("empty-upload");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let file = dir.join("empty.txt");
+    std::fs::write(&file, b"").unwrap();
+
+    let task = SyncTask::new(
+        "path:empty.txt".to_string(),
+        TaskKind::UploadFile,
+        json!({
+            "view": "my-files",
+            "drive_tag": "me",
+            "rel_path": "empty.txt",
+            "local_path": file.to_string_lossy(),
+            "parent_rel": "",
+            "rel_root": "",
+            "root_item_id": "root",
+            "file_name": "empty.txt",
+            "size": 0,
+            "mtime_ms": 0,
+            "item_id": null,
+        }),
+        "local-new",
+    );
+
+    run_upload_task(
+        "fake-token".to_string(),
+        conn.clone(),
+        env.running.clone(),
+        app.handle().clone(),
+        task,
+    )
+    .await
+    .unwrap();
+
+    let row = manifest_by_item_key(&conn, "pe").unwrap();
+    assert_eq!(row.size, 0);
+    assert!(
+        row.is_verified_synced(),
+        "the empty file's baseline is verified (no session needed)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T4: a local file that vanishes between analyze and execution drops
+/// its upload task quietly — no request is made at all.
+#[tokio::test]
+async fn upload_task_dropped_when_local_file_vanished() {
+    let _graph_guard = crate::components::graph::set_graph_base_for_test("http://127.0.0.1:1");
+    let app = tauri::test::mock_app();
+    let env = test_env("vanished-upload");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    let task = SyncTask::new(
+        "path:gone.txt".to_string(),
+        TaskKind::UploadFile,
+        json!({
+            "view": "my-files",
+            "drive_tag": "me",
+            "rel_path": "gone.txt",
+            "local_path": dir.join("gone.txt").to_string_lossy(),
+            "parent_rel": "",
+            "rel_root": "",
+            "root_item_id": "root",
+            "file_name": "gone.txt",
+            "size": 10,
+            "mtime_ms": 0,
+            "item_id": null,
+        }),
+        "local-new",
+    );
+    pool_put(&conn, &task);
+
+    run_upload_task(
+        "fake-token".to_string(),
+        conn.clone(),
+        env.running.clone(),
+        app.handle().clone(),
+        task,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(pool_count(&conn), 0, "the task left the pool quietly");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// T5: a locally edited top-level shared file whose server copy ALSO
+/// changed becomes a conflict task (the snapshot flow protects the
+/// server version at execution).
+#[tokio::test]
+async fn shared_top_level_local_edit_with_remote_change_is_a_conflict() {
+    let app = tauri::test::mock_app();
+    let server = MockServer::start().await;
+    let web_hash = crate::hash::quickxor_b64(b"web new!!");
+    Mock::given(method("GET"))
+        .and(path("/me/drive/sharedWithMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [
+            {
+                "id": "g1", "name": "top.txt", "size": 10,
+                "eTag": "e2", "file": {},
+                "remoteItem": {
+                    "id": "r-top",
+                    "parentReference": { "driveId": "d-1" },
+                    "file": { "hashes": { "quickXorHash": web_hash } },
+                    "size": 10
+                }
+            }
+        ] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/insights/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+        .mount(&server)
+        .await;
+
+    let _guard = set_graph_base_for_test(&server.uri());
+    let mut env = test_env("shared-conflict");
+    let conn = env.conn.clone();
+    let dir = env.dir.clone();
+
+    // Local copy present and modified, no row (first-sync state).
+    let target = dir.join("top.txt");
+    std::fs::write(&target, b"local edit").unwrap();
+
+    let mut ctx = ctx_of(app.handle(), &mut env).await;
+    analyze_view(&mut ctx, "shared-with-me", dir.to_str().unwrap())
+        .await
+        .unwrap();
+
+    let tasks = pool_all(&conn);
+    assert_eq!(tasks.len(), 1, "one conflict task: {tasks:?}");
+    assert_eq!(tasks[0].kind, TaskKind::DownloadFile);
+    assert_eq!(tasks[0].file_key, "r-top");
+    assert_eq!(tasks[0].payload["conflict"], true);
     std::fs::remove_dir_all(&dir).unwrap();
 }

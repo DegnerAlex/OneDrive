@@ -319,16 +319,57 @@ pub async fn open_url_externally(url: String) -> Result<(), String> {
     open_via_host(&url, None)
 }
 
+/// Open a local file with the OS default application using the local
+/// toolchain (gio → xdg-open → kde-open). This is the NATIVE path: the
+/// app runs on the host, the path is directly resolvable and the
+/// default app for the MIME type launches on the spot.
+fn open_via_local_tools(path: &str) -> Result<(), String> {
+    use std::process::Command;
+    let run = |prog: &str, args: &[&str]| -> Result<std::process::Output, String> {
+        Command::new(prog)
+            .args(args)
+            .output()
+            .map_err(|e| format!("spawn {prog} failed: {e}"))
+    };
+    for (prog, args) in [
+        ("gio", vec!["open", path]),
+        ("xdg-open", vec![path]),
+        ("kde-open", vec![path]),
+    ] {
+        match run(prog, &args) {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                log::info!(
+                    "[onedrive] {prog} open failed: {} {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => log::info!("[onedrive] {prog} unavailable: {e}"),
+        }
+    }
+    Err("no local file opener available (gio/xdg-open/kde-open)".into())
+}
+
 /// Open a LOCAL file with the host's default application (the default
 /// editor for its MIME type). Used when the clicked file already exists
-/// in the sync folder — the local copy replaces the web redirect. The
-/// container path is translated to the host path first (bind mounts
-/// `/srv/…` ↔ `~/…`), so the host's portal resolves the file.
+/// in the sync folder — the local copy replaces the web redirect.
+///
+/// - NATIVE build: the file is opened directly (gio/xdg-open), the
+///   default app launches on the spot.
+/// - CONTAINER dev build: the file lives on a bind mount (`/srv/…` ↔
+///   `~/…`, injected via `ONEDRIVE_HOST_*`), so the host session is
+///   reached through xdg-desktop-portal with the HOST path; when the
+///   host lacks an OpenURI portal implementation the error surfaces and
+///   the frontend falls back to the web URL.
 #[tauri::command]
 pub async fn open_local_file(path: String) -> Result<(), String> {
-    let host_path = resolve_host_path(&path);
     if !std::path::Path::new(&path).exists() {
         return Err(format!("local file not found: {path}"));
+    }
+    let host_path = resolve_host_path(&path);
+    if host_path == path {
+        return open_via_local_tools(&path);
     }
     open_via_host(&file_uri(&host_path), Some(&path))
 }
