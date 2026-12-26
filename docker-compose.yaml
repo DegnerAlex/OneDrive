@@ -43,8 +43,8 @@ services:
       # opener plugin ("Search" in the selection menu) talks to the host
       # session bus so URLs open in the host's default browser
       - DBUS_SESSION_BUS_ADDRESS=unix:path=${XDG_RUNTIME_DIR:-/run/user/1000}/bus
-      # WebKitGTK does not receive file drops on native Wayland; run the
-      # webview under XWayland so drag & drop works.
+      # WebKitGTK has input quirks on native Wayland; run the webview
+      # under XWayland for compatibility.
       - GDK_BACKEND=x11
       - DISPLAY=${DISPLAY:-:1}
       - XAUTHORITY=/root/.Xauthority
