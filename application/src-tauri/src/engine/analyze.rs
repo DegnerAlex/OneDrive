@@ -608,16 +608,16 @@ pub(crate) async fn analyze_view<R: tauri::Runtime>(
                     .and_then(|v| v.as_u64())
                     .or_else(|| item.get("size").and_then(|v| v.as_u64()))
                     .unwrap_or(0);
-                let local_now = tokio::fs::metadata(&target).await.is_ok();
-                let unmodified = match (&row, local_now) {
-                    (Some(r), true) => {
-                        let meta = tokio::fs::metadata(&target).await.ok();
-                        meta.map_or(false, |m| {
-                            r.size == m.len() as i64 && mtime_ms_of(&m) == Some(r.local_mtime_ms)
-                        })
+                // One stat serves both the presence check and the
+                // unmodified comparison.
+                let stat = tokio::fs::metadata(&target).await.ok();
+                let unmodified = match (&row, &stat) {
+                    (Some(r), Some(m)) => {
+                        r.size == m.len() as i64 && mtime_ms_of(m) == Some(r.local_mtime_ms)
                     }
                     _ => false,
                 };
+                let local_now = stat.is_some();
                 let changed = row
                     .as_ref()
                     .map(|r| remote_item_changed(r, &item))

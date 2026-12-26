@@ -523,7 +523,6 @@ export default class App extends Component<AppProps, AppState> {
             user={this.state.user}
             syncRunning={this.state.syncRunning}
             syncDirs={this.state.syncDirs}
-            currentView={this.state.currentView}
             onViewChange={(view) => this.setState({ currentView: view })}
           />
           {this.state.syncError && (

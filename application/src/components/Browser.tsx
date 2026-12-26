@@ -74,7 +74,6 @@ export default class OneDriveBrowser extends Component<
     user: AccountInfo;
     syncRunning: boolean;
     syncDirs: Record<string, string>;
-    currentView: SourceView;
     onViewChange?: (view: SourceView) => void;
   },
   BrowserState
@@ -90,7 +89,6 @@ export default class OneDriveBrowser extends Component<
       user: AccountInfo;
       syncRunning: boolean;
       syncDirs: Record<string, string>;
-      currentView: SourceView;
     }>,
     nextState: Readonly<BrowserState>,
   ): boolean {
@@ -98,8 +96,7 @@ export default class OneDriveBrowser extends Component<
     return (
       this.props.user !== nextProps.user ||
       this.props.syncRunning !== nextProps.syncRunning ||
-      this.props.syncDirs !== nextProps.syncDirs ||
-      this.props.currentView !== nextProps.currentView
+      this.props.syncDirs !== nextProps.syncDirs
     );
   }
 

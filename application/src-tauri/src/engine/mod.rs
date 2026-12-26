@@ -572,57 +572,8 @@ pub async fn run_engine(
         if want_watch != watch_targets {
             watcher = None; // dropping the old watcher stops it
             watch_targets = want_watch.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            match notify::recommended_watcher(tx) {
-                Ok(mut w) => {
-                    for dir in &watch_targets {
-                        let _ = w.watch(Path::new(dir), RecursiveMode::Recursive);
-                    }
-                    let wake_epoch = epoch.clone();
-                    let wake_running = running.clone();
-                    let wake_tomb = tombstones.clone();
-                    let wake_renames = renames.clone();
-                    std::thread::spawn(move || {
-                        // Channel closes when the watcher is dropped.
-                        for res in rx {
-                            if let Ok(event) = res {
-                                match event.kind {
-                                    notify::EventKind::Modify(
-                                        notify::event::ModifyKind::Name(_),
-                                    ) if event.paths.len() == 2 => {
-                                        // A rename pair: old → new. The
-                                        // engine turns it into a server-side
-                                        // rename instead of delete+re-upload.
-                                        let mut rn = wake_renames
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner());
-                                        rn.insert(
-                                            event.paths[0].to_string_lossy().to_string(),
-                                            event.paths[1].to_string_lossy().to_string(),
-                                        );
-                                    }
-                                    notify::EventKind::Remove(_) => {
-                                        let mut tombs = wake_tomb
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner());
-                                        for p in &event.paths {
-                                            tombs.insert(
-                                                p.to_string_lossy().to_string(),
-                                                now_ms(),
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                wake_epoch.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if !wake_running.load(Ordering::Relaxed) {
-                                break;
-                            }
-                        }
-                    });
-                    watcher = Some(Box::new(w));
-                }
+            match spawn_watcher(&watch_targets, &tombstones, &renames, &epoch, &running) {
+                Ok(w) => watcher = Some(w),
                 Err(e) => {
                     let _ = app.emit("sync-error", format!("fs watcher: {e}"));
                 }
@@ -715,6 +666,60 @@ pub async fn run_engine(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// Build the recursive fs watcher over the sync dirs: Remove events
+/// become tombstones, rename pairs go to the rename map, everything
+/// wakes the pass loop via the epoch counter.
+fn spawn_watcher(
+    targets: &[String],
+    tombstones: &Arc<StdMutex<HashMap<String, i64>>>,
+    renames: &Arc<StdMutex<HashMap<String, String>>>,
+    epoch: &Arc<AtomicU64>,
+    running: &Arc<AtomicBool>,
+) -> notify::Result<Box<dyn Watcher + Send>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    for dir in targets {
+        watcher.watch(Path::new(dir), RecursiveMode::Recursive)?;
+    }
+    let wake_epoch = epoch.clone();
+    let wake_running = running.clone();
+    let wake_tomb = tombstones.clone();
+    let wake_renames = renames.clone();
+    std::thread::spawn(move || {
+        // The channel closes when the watcher is dropped.
+        for res in rx {
+            if let Ok(event) = res {
+                match event.kind {
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                        if event.paths.len() == 2 =>
+                    {
+                        // A rename pair: old → new. The engine turns it
+                        // into a server-side rename instead of the
+                        // delete+re-upload flows.
+                        let mut rn = wake_renames.lock().unwrap_or_else(|p| p.into_inner());
+                        rn.insert(
+                            event.paths[0].to_string_lossy().to_string(),
+                            event.paths[1].to_string_lossy().to_string(),
+                        );
+                    }
+                    notify::EventKind::Remove(_) => {
+                        let mut tombs = wake_tomb.lock().unwrap_or_else(|p| p.into_inner());
+                        for p in &event.paths {
+                            tombs.insert(p.to_string_lossy().to_string(), now_ms());
+                        }
+                    }
+                    _ => {}
+                }
+                wake_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            if !wake_running.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+    Ok(Box::new(watcher))
 }
 
 mod analyze;

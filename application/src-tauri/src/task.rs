@@ -20,8 +20,6 @@ pub enum TaskKind {
     DownloadFile,
     /// Remote item deleted (`@removed`) → drop the local copy.
     RemoveLocal,
-    /// Local item gone and the remote still matches → delete remote.
-    RemoveRemote,
 }
 
 impl TaskKind {
@@ -30,7 +28,6 @@ impl TaskKind {
             TaskKind::UploadFile => "upload",
             TaskKind::DownloadFile => "download",
             TaskKind::RemoveLocal => "remove_local",
-            TaskKind::RemoveRemote => "remove_remote",
         }
     }
 
@@ -39,7 +36,6 @@ impl TaskKind {
             "upload" => Some(TaskKind::UploadFile),
             "download" => Some(TaskKind::DownloadFile),
             "remove_local" => Some(TaskKind::RemoveLocal),
-            "remove_remote" => Some(TaskKind::RemoveRemote),
             _ => None,
         }
     }
@@ -52,7 +48,6 @@ impl TaskKind {
             TaskKind::DownloadFile => 0,
             TaskKind::UploadFile => 1,
             TaskKind::RemoveLocal => 2,
-            TaskKind::RemoveRemote => 3,
         }
     }
 }

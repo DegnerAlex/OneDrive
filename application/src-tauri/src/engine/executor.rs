@@ -292,6 +292,9 @@ pub(crate) async fn run_upload_task<R: tauri::Runtime>(
         pool_remove(&conn, &task.file_key);
         return Ok(());
     }
+    // One baseline lookup reused by the revalidation and the conflict
+    // preflight below.
+    let baseline_row = manifest_by_item_key(&conn, &task.file_key);
     // Task revalidation BY HASH: the row may have reached the
     // verified-synced state since this task was queued — e.g. the upload
     // already completed in an earlier run that was killed before it
@@ -299,7 +302,7 @@ pub(crate) async fn run_upload_task<R: tauri::Runtime>(
     // still equals the verified baseline, the task is obsolete —
     // re-running it would push identical content again (100 MB+ files).
     // The hash cache makes this free for unchanged files.
-    if let Some(row) = manifest_by_item_key(&conn, &task.file_key) {
+    if let Some(row) = &baseline_row {
         if row.is_verified_synced() {
             if let Ok(local_now) = crate::hash::local_hash(&local_path) {
                 if row.prev_hash.as_deref() == Some(local_now.as_str()) {
@@ -331,67 +334,22 @@ pub(crate) async fn run_upload_task<R: tauri::Runtime>(
         }
     };
 
-    // Conflict revalidation (req. safety-2): the decision to upload was
-    // made during analyze — the server copy may have changed since
-    // (another device, throttled delta window). Never overwrite
-    // unverified server content: snapshot the CURRENT server version to
-    // a marked backup before the replace upload.
-    let baseline_row = manifest_by_item_key(&conn, &task.file_key);
-    match crate::graph::graph_request_item(&drive_ref.item_url(&item_id), &token).await {
-        Ok(server_meta) => {
-            let diverged = match &baseline_row {
-                Some(r) => crate::manifest::remote_item_changed(r, &server_meta),
-                None => true, // adopted placeholder — content is unknown
-            };
-            if diverged {
-                let server_size = server_meta
-                    .get("size")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-                let base =
-                    conflict_backup_name(&file_name, "server", &ts);
-                let (stem, ext) = match base.rsplit_once('.') {
-                    Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-                    _ => (base.clone(), String::new()),
-                };
-                let mut backup = local_path.with_file_name(&base);
-                let mut counter = 1u32;
-                while tokio::fs::metadata(&backup).await.is_ok() {
-                    backup = local_path.with_file_name(format!("{stem}.{counter}{ext}"));
-                    counter += 1;
-                }
-                let server_hash = remote_hash(&server_meta).map(str::to_string);
-                download_to_file(
-                    &drive_ref.content_url(&item_id),
-                    &token,
-                    &backup,
-                    server_size,
-                    &running,
-                    true,
-                    server_hash.as_deref(),
-                )
-                .await
-                .map_err(|e| format!("conflict snapshot {file_name}: {e}"))?;
-                warn!(
-                    "upload: server copy of {rel_path} changed since baseline — snapshot: {}",
-                    backup.display()
-                );
-                let _ = app.emit(
-                    "sync-conflict",
-                    json!({
-                        "file": rel_path,
-                        "backup": backup.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
-                    }),
-                );
-            }
-        }
-        Err(e) if e.contains("404") => {} // item gone remotely — nothing to protect
-        Err(e) => {
-            // Fail-closed: never overwrite content we could not verify.
-            return Err(format!("upload preflight {file_name}: {e}"));
-        }
-    }
+    // Conflict revalidation (req. safety-2): snapshot the CURRENT
+    // server version to a marked backup when it diverged from the
+    // baseline since the upload was decided — never overwrite
+    // unverified server content.
+    snapshot_diverged_server_copy(
+        &token,
+        &drive_ref,
+        &item_id,
+        &local_path,
+        &file_name,
+        &rel_path,
+        baseline_row.as_ref(),
+        &running,
+        &app,
+    )
+    .await?;
 
     let (up_etag, up_ctag, remote_hash) = if size_now > 0 {
         let (e, c, h) = upload_via_session(
@@ -472,6 +430,85 @@ pub(crate) async fn run_upload_task<R: tauri::Runtime>(
     // after a restart).
     pool_remove(&conn, &task.file_key);
     let _ = app.emit("sync-progress", format!("{view}: uploaded {rel_path}"));
+    Ok(())
+}
+
+/// Conflict preflight for a replace upload (req. safety-2): when the
+/// server copy diverged from the manifest baseline since the upload was
+/// decided, its CURRENT content is snapshotted to a marked local backup
+/// (`<name>.server.<ts>.<ext>`, matched by `is_modified_copy` — never
+/// re-uploaded) before the local version overwrites the item. Meta
+/// fetch failures FAIL CLOSED: the task stays queued and the server is
+/// untouched; 404 means there is nothing on the server to protect.
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_diverged_server_copy<R: tauri::Runtime>(
+    token: &str,
+    drive_ref: &DriveRef,
+    item_id: &str,
+    local_path: &Path,
+    file_name: &str,
+    rel_path: &str,
+    baseline: Option<&ManifestRow>,
+    running: &AtomicBool,
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    let server_meta =
+        match crate::graph::graph_request_item(&drive_ref.item_url(item_id), token).await {
+            Ok(meta) => meta,
+            Err(e) if e.contains("404") => return Ok(()), // item gone — nothing to protect
+            Err(e) => return Err(format!("upload preflight {file_name}: {e}")),
+        };
+    let server_hash = remote_hash(&server_meta).map(str::to_string);
+    let server_size = server_meta
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    // A brand-new placeholder (empty, no hash) has no content to
+    // protect — snapshotting it would create a bogus empty backup.
+    if server_size == 0 && server_hash.is_none() {
+        return Ok(());
+    }
+    let diverged = match baseline {
+        Some(row) => crate::manifest::remote_item_changed(row, &server_meta),
+        None => true, // adopted placeholder — content is unknown to us
+    };
+    if !diverged {
+        return Ok(());
+    }
+    let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let base = conflict_backup_name(file_name, "server", &ts);
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (base.clone(), String::new()),
+    };
+    let mut backup = local_path.with_file_name(&base);
+    let mut counter = 1u32;
+    while tokio::fs::metadata(&backup).await.is_ok() {
+        backup = local_path.with_file_name(format!("{stem}.{counter}{ext}"));
+        counter += 1;
+    }
+    download_to_file(
+        &drive_ref.content_url(item_id),
+        token,
+        &backup,
+        server_size,
+        running,
+        true,
+        server_hash.as_deref(),
+    )
+    .await
+    .map_err(|e| format!("conflict snapshot {file_name}: {e}"))?;
+    warn!(
+        "upload: server copy of {rel_path} changed since baseline — snapshot: {}",
+        backup.display()
+    );
+    let _ = app.emit(
+        "sync-conflict",
+        json!({
+            "file": rel_path,
+            "backup": backup.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+        }),
+    );
     Ok(())
 }
 
@@ -668,7 +705,7 @@ pub(crate) async fn execute_task_pool<R: tauri::Runtime>(
     // --- removals (sequential; row-drop-before-delete invariant) ---
     let removal_tasks: Vec<SyncTask> = tasks
         .iter()
-        .filter(|t| matches!(t.kind, TaskKind::RemoveLocal | TaskKind::RemoveRemote))
+        .filter(|t| t.kind == TaskKind::RemoveLocal)
         .cloned()
         .collect();
     for task in removal_tasks {
@@ -681,24 +718,6 @@ pub(crate) async fn execute_task_pool<R: tauri::Runtime>(
                 } else {
                     let item_id = task.payload["item_id"].as_str();
                     remove_unchecked_file(ctx.conn, &target, item_id, None).await
-                }
-            }
-            TaskKind::RemoveRemote => {
-                let drive_tag = task.payload["drive_tag"].as_str().unwrap_or_default();
-                let item_id = task.payload["item_id"].as_str().unwrap_or_default();
-                match DriveRef::from_tag(drive_tag) {
-                    Some(dr) => {
-                        crate::manifest::delete_remote(
-                            crate::graph::http_client(),
-                            ctx.token,
-                            &dr,
-                            item_id,
-                        )
-                        .await?;
-                        manifest_delete(ctx.conn, &task.file_key);
-                        Ok(())
-                    }
-                    None => Err("unknown drive reference".into()),
                 }
             }
             _ => Ok(()),

@@ -292,9 +292,18 @@ pub async fn download_to_file(
     if !force && expected_size > 0 {
         if let Ok(meta) = tokio::fs::metadata(dest).await {
             if meta.len() == expected_size {
-                // Already downloaded (content verified at that time).
+                // Same size as the remote item — but only trust it as
+                // "already downloaded" when the content hash matches
+                // too (the hash cache makes this free). A same-size
+                // mismatch falls through to a real download.
                 let hash = crate::hash::local_hash(dest)?;
-                return Ok((false, hash));
+                let verified = match expected_hash {
+                    Some(expected) => expected == hash.as_str(),
+                    None => true,
+                };
+                if verified {
+                    return Ok((false, hash));
+                }
             }
         }
     }

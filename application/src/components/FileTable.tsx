@@ -46,7 +46,7 @@ export interface FileTableProps {
 /** The file listing table: sorting, per-row sync checkboxes, local
  * presence icons, truncated names with tooltips and the download action. */
 export function FileTable(props: FileTableProps & {
-  part?: "header" | "body" | "full";
+  part: "header" | "body";
 }) {
   const dir = props.sortDir === "asc" ? 1 : -1;
   const sorted = [...props.items].sort((a, b) => {
@@ -243,12 +243,5 @@ export function FileTable(props: FileTableProps & {
     </Table>
   );
 
-  if (props.part === "header") return headerTable;
-  if (props.part === "body") return bodyTable;
-  return (
-    <>
-      {headerTable}
-      {bodyTable}
-    </>
-  );
+  return props.part === "header" ? headerTable : bodyTable;
 }
