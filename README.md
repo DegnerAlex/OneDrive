@@ -10,48 +10,41 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 
 ### Authentication
 
-- **Microsoft sign-in** — OAuth 2.0 redirect flow with PKCE against the `common` authority; both personal and work/school accounts. Consent for all scopes happens on the first sign-in.
-- **Delegated Graph scopes** — `User.Read`, `Files.ReadWrite`, `Files.ReadWrite.All`, `Sites.ReadWrite.All` (write scopes are required for uploads, `Sites.ReadWrite.All` covers SharePoint-backed shared folders), `offline_access` (refresh tokens for the background engine).
-- **Persistent session** — the auth token cache survives app restarts; without a cached account a cookie-based silent single sign-on restores the session without interaction.
-- **Token lifecycle** — silent renewal with a redirect fallback when interaction is required. The sync engine gets fresh tokens hot-swapped: it requests one via the `sync-need-token` event and the frontend also pushes a new token proactively every 45 minutes — no engine restart.
+- **Microsoft sign-in** — sign in once with a Microsoft account: personal, or work/school. All required permissions are granted on the first sign-in.
+- **Persistent session** — the session survives app restarts; even without a stored session, silent single sign-on can restore it without any interaction.
+- **Token lifecycle** — access tokens renew automatically, and the running sync engine picks up fresh tokens without a restart.
 
 ### File browser
 
-- **Two views** — *My files* (the user's own drive) and *Shared with me*, the latter merged and deduplicated from three Graph sources: root shortcuts, direct sharing grants (`/me/drive/sharedWithMe`), and Office Graph insights (`/me/insights/shared`) for files shared via Teams/SharePoint.
-- **Instant "Shared with me"** — right after sign-in the Rust backend rebuilds the shared list in the background and caches it (5 min TTL); the view opens from the cache and refreshes silently when the preload finishes. The JS side keeps its own 5-minute view cache so switching views is instant; the Refresh button bypasses it.
-- **Navigation** — breadcrumbs with per-kind addressing: own-drive folders by path, shared folders by `driveId + itemId`, insight folder stubs via parsed OneDrive-for-Business personal-site URLs (`/personal/{upn}/Documents/…` → `/users/{upn}/drive`).
-- **Search** — *My files*: full-drive search via Graph `search(q='…')`, results are navigable to their containing folder; *Shared with me*: client-side filtering.
-- **Listing details** — folders first, then case-insensitive by name; size/date columns (folders show their `childCount`); full-name tooltips on truncated names (custom instant tooltips, no native `title` delay); a "Shared" tag marks shared entries.
-- **Open & save** — clicking a file that already exists in the sync folder opens the **local copy with the host's default application** (its default editor) — no web redirect; everything else opens in the *host's* default browser via its `webUrl` (routed through the host `xdg-desktop-portal` over the mounted D-Bus session, with `xdg-open`/`gio` fallbacks), or is saved anywhere with the native "Save as" dialog, streaming the download straight to disk.
-- **Local presence** — in folders under sync, a column shows which files already exist on disk; checked with a debounced, batched IPC call for the whole page.
-- **Live refresh** — after every sync pass the current listing re-fetches silently (no spinner, no flicker), so added/deleted files and presence icons stay current while a folder is open.
-- **Debug mode** — `?debug=1` shows per-source item counts (root / direct grants / insights).
+- **Two views** — *My files* (your own drive) and *Shared with me*: the shared list merges and deduplicates everything shared with you — folder shortcuts, direct shares, and files shared through Teams or SharePoint.
+- **Instant "Shared with me"** — right after sign-in the app rebuilds the shared list in the background and caches it; the view opens instantly from the cache and refreshes silently when the rebuild finishes. The Refresh button always fetches fresh.
+- **Navigation** — breadcrumbs everywhere: your own folders by path; shared folders and Teams/SharePoint content jump straight to the right place, even when a share points deep inside someone else's OneDrive.
+- **Search** — *My files*: full-drive search whose results open the containing folder; *Shared with me*: instant filtering of the current list.
+- **Listing details** — folders first, then case-insensitive by name; size and date columns (folders show how many items they contain); full-name tooltips on truncated names appear instantly, without the browser's native delay; a "Shared" tag marks shared entries.
+- **Open & save** — clicking a file that already exists in the sync folder opens the **local copy in the host's default application** — no web redirect. Everything else opens in your default browser, or can be saved anywhere with the native "Save as" dialog while the download streams straight to disk.
+- **Local presence** — in folders under sync, a column shows which files already exist on disk.
+- **Live refresh** — after every sync pass the current listing refreshes silently, with no spinner and no flicker: new, deleted and freshly downloaded files appear while a folder is open.
 
 ### Profile & settings
 
-- **Profile row** — avatar (Graph photo, cached as a data URL), display name, sign-out, and an "Open OneDrive in browser" button (drive `webUrl`, cached).
-- **Sync folder per view** — native directory picker; one target folder for *Private files*, one for *Shared files*, independently set or cleared. Clearing one view stops only that view; the other keeps syncing.
-- **Exclusions** — per-item checkboxes (plus check-all/none on the header), persisted locally and hot-pushed to the running engine; applies from the next pass.
+- **Profile row** — your avatar and display name, sign-out, and an "Open OneDrive in browser" button.
+- **Sync folder per view** — a native directory picker: one target folder for *Private files*, one for *Shared files*, set or cleared independently. Clearing one view stops only that view; the other keeps syncing.
+- **Exclusions** — per-item switches (plus check-all/none on the header), persisted locally and applied by the running engine from the next pass.
 - **Persistent sync state** — the running flag, folder targets and exclusions survive restarts; if sync was running before relaunch, the engine restarts automatically.
 - **Status surfaced** — sync errors appear in a notification banner, "Sync paused: …" is shown while a target folder is missing, and the banner clears itself after a clean pass.
 
-### Sync engine (Rust background task)
+### Sync engine
 
-- **Bidirectional** — a download pass walks the remote tree iteratively and fetches changes into the view's folder; an upload pass walks the local tree and pushes files not yet in the manifest.
-- **Content identity** — OneDrive-for-Business QuickXorHash computed locally with the identical algorithm; every transfer is verified against the server-side hash before it is marked synced.
-- **Verified baseline** — the manifest stores the last verified-synced version (`prev_hash`) plus the observed `local_hash`/`remote_hash`; "changed" decisions compare against the baseline, never against timestamps alone.
-- **Uploads** — via chunked upload sessions (5 MiB chunks); an empty placeholder item is created first (a 409 conflict adopts the existing item), and missing remote subfolders are created automatically along the path.
-- **Remote monitoring** — the Graph **delta API** with a persisted `deltaLink` per root (the my-files root and every shared folder root); expired links (HTTP 410) and transient failures fall back to a full walk, **throttling defers the root to the next pass instead** (a walk would deepen the throttle), and a weekly integrity walk self-heals drift.
-- **Durable task pool** — a local database table holds one task per file (the newest decision replaces the previous one); tasks survive restarts, are revalidated by content hash before execution, and failed ones retry up to 5 times before surfacing an error.
-- **Conflict safety** — locally modified or user-created files are never overwritten or deleted — they are renamed to `<name>.<hostname>.<date>` instead (host + date exactly once, no stacking on repeats).
-- **Deletion mirroring** — local deletions (fs-watcher tombstones plus a sweep of the manifest) delete the remote item only when its eTag/cTag still matches the last-synced version; rows outside the current sync folder are scope leftovers and never touch the server.
-- **Instant reaction** — a recursive filesystem watcher bumps the engine epoch within ~1 s; a clean pass picks changes up in ~2–5 s. Status-bar events show the file being scanned/downloaded/uploaded.
-- **Resilience** — 401 triggers a hot token refresh without an engine restart; throttling (429/503) honors `Retry-After` across up to 4 retries within a request, transient network errors retry once in-request; the engine idles (and reports "paused") while target folders are missing; unknown errors are surfaced in the UI.
-
-### UI
-
-- **Breeze styling** — KDE Plasma look: flat buttons, Dolphin-style breadcrumbs and a compact icon-only places sidebar (43 px rail), thin scrollbars (custom `theme.css`).
-- **Fixed-height layout** — breadcrumbs on top, places panel beside the file list; only the file list scrolls.
+- **Bidirectional** — remote changes are fetched into your sync folders; local new and changed files are pushed to the cloud.
+- **Content verification** — every transfer is verified with a content checksum on both sides before it counts as synced; a corrupted transfer is never marked done — it simply retries.
+- **Reliable baseline** — the app remembers the exact version each side was last confirmed synced on; every change decision compares against that baseline, never against timestamps alone.
+- **Uploads** — large files upload in chunks; missing cloud folders along the path are created automatically; when the cloud already holds identical content, it is adopted instead of re-uploaded.
+- **Incremental monitoring** — after the first full scan, each synced root tracks only what changed on the server. Expired monitoring state falls back to a full rescan; a transient server rate limit politely waits for the next pass instead of hammering the service; a periodic full rescan self-heals any drift.
+- **Durable task pool** — every pending change is one queued task that survives restarts and crashes; queued work is re-checked before running (a killed app never re-transfers the same data), and a failing task retries several times before an error is surfaced.
+- **Conflict safety** — locally modified or user-created files are never overwritten or deleted: they are renamed with the computer name and date added, so both versions survive, and repeated conflicts never stack suffixes.
+- **Deletion mirroring** — deleting a file locally deletes the cloud copy only when it has not changed on the server since the last sync; if it HAS changed, its content is restored locally instead, with a notification explaining why. Leftovers from a previously chosen sync folder are never deleted on the server.
+- **Instant reaction** — a filesystem watcher wakes the engine within about a second, so changes are typically synced within seconds. The status bar shows the file being scanned, downloaded or uploaded, plus overall progress.
+- **Resilience** — an expired sign-in is renewed without restarting sync; server rate limits are respected with automatic waits; transient network errors are retried; while a target folder is missing, the engine idles and reports "paused".
 
 ## Quick start
 
