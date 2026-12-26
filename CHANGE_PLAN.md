@@ -1,3 +1,52 @@
+# Change Plan: Safety Revision 2 (remaining data-safety windows)
+
+Source request: user — repeat safety analysis after Revision 1; user
+decisions: **D and E ignored** (excluded-children folder-cascade semantics
+stays as is), **F applied now** with the backup format kept as
+`<name>.<host>.<ts>.<ext>` (no new marker).
+
+## A. Download-time local revalidation — PROPOSED
+Decision "download over" is made in analyze; the executor overwrites
+without re-checking. A user edit (or a newly created file) between
+decision and execution is silently replaced by the remote version —
+the last real local-edit-loss window.
+
+Fix: record `(size, mtime)` of the local copy at decision time in the
+download payload; `run_download_batch` stats the target first: absent
+or changed since the decision → drop the task (next pass re-decides),
+never overwrite blind. One stat per download.
+
+## B. Presence-wins for identical resurrected copies — PROPOSED
+Tombstone + a local copy whose hash equals the baseline currently
+deletes BOTH copies. But identical presence can mean "the user undid
+the deletion" (trash restore keeps mtime) — deleting again is an
+accidental-deletion amplifier.
+
+Fix: a tombstone only executes when the path is genuinely ABSENT; an
+identical copy present → drop the tombstone, keep copy + row (the file
+stays consistent everywhere). Trade-off: a deletion with an immediate
+undo looks like "the file came back" — acceptable vs destroying a
+restored copy. With A, the engine-race source of identical copies
+mostly disappears.
+
+## C. Top-level shared files are download-only — PROPOSED
+`analyze_local_tree` runs per folder entry only; local edits/new files
+directly in the shared root are never uploaded (deletions DO propagate
+— asymmetric). Options: (a) upload via `remoteItem.parentReference`
+(medium), or (b) minimum: UI notice "this file is download-only".
+Also unify the manifest key for such rows (dedupe-key vs item id).
+
+## F. Backup-name recognition + watcher noise — APPLIED
+Backup format stays `<name>.<host>.<ts>.<ext>` (user decision — no new
+marker). `is_modified_copy` now requires the EXACT engine pattern — a
+timestamp segment immediately preceded by THIS machine's host segment
+(or the reserved `server` pseudo-host used by upload snapshots), with
+the optional `.N` collision counter and the no-extension variant.
+A user file that merely contains a timestamp
+(`report.2025-01-01_10-00-00.pdf`) is no longer silently skipped from
+syncing. The watcher ignores `.part` temporaries (no rename pairs, no
+tombstones for them).
+
 # Change Plan: Data Safety Revision (local edits, server copies, accidental deletions)
 
 Status: APPLIED — all five items implemented, 6 new tests, 61/61 green.

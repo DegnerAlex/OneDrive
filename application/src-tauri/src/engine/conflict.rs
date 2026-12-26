@@ -24,12 +24,54 @@ pub(crate) fn is_ts_segment(s: &str) -> bool {
         .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
 }
 
+/// The host segment of engine-created backup names. Server-snapshot
+/// backups (uploads that overwrote a diverged server copy) use the
+/// reserved pseudo-host "server".
+pub(crate) fn current_host() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".into())
+}
+
+pub(crate) const SNAPSHOT_HOST: &str = "server";
+
 /// True for the local "modified copy" names the engine itself creates
 /// when it keeps user-edited files instead of overwriting/deleting them
-/// (`<stem>.<hostname>.YYYY-MM-DD_HH-MM-SS[.N].<ext>`). These must never
-/// be uploaded back to the server — they are local-only backups.
+/// — the EXACT pattern `<name>.<host>.<ts>[.N].<ext>` (also without an
+/// extension), where `<host>` is THIS machine's hostname or the
+/// reserved `server` pseudo-host. A user file that merely contains a
+/// timestamp segment (`report.2025-01-01_10-00-00.pdf`) is NOT a backup
+/// and must sync normally.
 pub(crate) fn is_modified_copy(file_name: &str) -> bool {
-    file_name.split('.').any(is_ts_segment)
+    let segs: Vec<&str> = file_name.split('.').collect();
+    if segs.len() < 3 {
+        return false;
+    }
+    let digits =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let ts_at = |segs: &[&str], ts: usize, host: usize| -> bool {
+        let is_ts = |s: &str| is_ts_segment(s) || s == "unknown-date";
+        ts < segs.len()
+            && host < ts
+            && is_ts(segs[ts])
+            && (segs[host] == current_host() || segs[host] == SNAPSHOT_HOST)
+    };
+    let n = segs.len();
+    // With an extension:  <name>.<host>.<ts>.<ext>
+    //                      <name>.<host>.<ts>.<N>.<ext>
+    if ts_at(&segs, n - 2, n - 3) {
+        return true;
+    }
+    if digits(segs[n - 2]) && ts_at(&segs, n - 3, n - 4) {
+        return true;
+    }
+    // Without an extension: <name>.<host>.<ts>
+    //                       <name>.<host>.<ts>.<N>
+    if ts_at(&segs, n - 1, n - 2) {
+        return true;
+    }
+    if digits(segs[n - 1]) && ts_at(&segs, n - 2, n - 3) {
+        return true;
+    }
+    false
 }
 
 /// Recover the original file name from an engine-produced modified-copy
@@ -83,7 +125,7 @@ pub(crate) fn conflict_backup_name(file_name: &str, host: &str, ts: &str) -> Str
 /// Returns the backup path on success.
 pub(crate) async fn rename_to_conflict_backup(path: &Path) -> Option<PathBuf> {
     let meta = tokio::fs::metadata(path).await.ok()?;
-    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".into());
+    let host = current_host();
     let ts = meta
         .modified()
         .ok()

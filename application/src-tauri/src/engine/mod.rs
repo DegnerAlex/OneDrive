@@ -691,26 +691,36 @@ fn spawn_watcher(
         // The channel closes when the watcher is dropped.
         for res in rx {
             if let Ok(event) = res {
-                match event.kind {
-                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                        if event.paths.len() == 2 =>
-                    {
-                        // A rename pair: old → new. The engine turns it
-                        // into a server-side rename instead of the
-                        // delete+re-upload flows.
-                        let mut rn = wake_renames.lock().unwrap_or_else(|p| p.into_inner());
-                        rn.insert(
-                            event.paths[0].to_string_lossy().to_string(),
-                            event.paths[1].to_string_lossy().to_string(),
-                        );
-                    }
-                    notify::EventKind::Remove(_) => {
-                        let mut tombs = wake_tomb.lock().unwrap_or_else(|p| p.into_inner());
-                        for p in &event.paths {
-                            tombs.insert(p.to_string_lossy().to_string(), now_ms());
+                // In-flight download temporaries (req. safety-3) are
+                // engine noise: no rename pairs, no tombstones.
+                let is_temp = event
+                    .paths
+                    .iter()
+                    .any(|p| p.to_string_lossy().ends_with(".part"));
+                if !is_temp {
+                    match event.kind {
+                        notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            if event.paths.len() == 2 =>
+                        {
+                            // A rename pair: old → new. The engine turns
+                            // it into a server-side rename instead of
+                            // the delete+re-upload flows.
+                            let mut rn =
+                                wake_renames.lock().unwrap_or_else(|p| p.into_inner());
+                            rn.insert(
+                                event.paths[0].to_string_lossy().to_string(),
+                                event.paths[1].to_string_lossy().to_string(),
+                            );
                         }
+                        notify::EventKind::Remove(_) => {
+                            let mut tombs =
+                                wake_tomb.lock().unwrap_or_else(|p| p.into_inner());
+                            for p in &event.paths {
+                                tombs.insert(p.to_string_lossy().to_string(), now_ms());
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 wake_epoch.fetch_add(1, Ordering::Relaxed);
             }

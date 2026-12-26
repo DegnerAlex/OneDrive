@@ -476,7 +476,7 @@ async fn snapshot_diverged_server_copy<R: tauri::Runtime>(
         return Ok(());
     }
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let base = conflict_backup_name(file_name, "server", &ts);
+    let base = conflict_backup_name(file_name, SNAPSHOT_HOST, &ts);
     let (stem, ext) = match base.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (base.clone(), String::new()),

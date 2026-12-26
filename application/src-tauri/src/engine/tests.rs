@@ -571,6 +571,7 @@ async fn reconcile_cleans_orphaned_files_of_excluded_folder() {
     let dir = env.dir.clone();
 
     // Excluded folder, recorded by a full walk…
+    let host = current_host();
     let folder_id = "item-folder".to_string();
     *env.excluded.lock().unwrap_or_else(|p| p.into_inner()) = vec![folder_id.clone()];
     state_set(
@@ -586,11 +587,8 @@ async fn reconcile_cleans_orphaned_files_of_excluded_folder() {
     let orphaned = dir.join("excluded-folder");
     std::fs::create_dir_all(orphaned.join("sub")).unwrap();
     std::fs::write(orphaned.join("synced.txt"), b"synced copy").unwrap();
-    std::fs::write(
-        orphaned.join("edited.<host>.2026-12-26_10-00-00.txt"),
-        b"user edit kept as backup",
-    )
-    .unwrap();
+    let backup_name = format!("edited.{host}.2026-12-26_10-00-00.txt");
+    std::fs::write(orphaned.join(&backup_name), b"user edit kept as backup").unwrap();
 
     let mut ctx = ctx_of(app.handle(), &mut env).await;
     reconcile_exclusions(&mut ctx).await;
@@ -600,9 +598,7 @@ async fn reconcile_cleans_orphaned_files_of_excluded_folder() {
         "the synced copy must be removed"
     );
     assert!(
-        orphaned
-            .join("edited.<host>.2026-12-26_10-00-00.txt")
-            .exists(),
+        orphaned.join(&backup_name).exists(),
         "user-modified copies are still kept under their marked names"
     );
     // The folder itself stays: it still holds the user's backup copy
@@ -1331,4 +1327,28 @@ async fn matches_with_diverged_content_is_backed_up_not_deleted() {
     assert_eq!(std::fs::read(&backups[0]).unwrap(), b"edited-10x");
     assert!(manifest_by_item_key(&conn, "f1").is_none());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// F: `is_modified_copy` recognizes ONLY the exact engine backup
+/// pattern `<name>.<host>.<ts>[.N].<ext>` with this machine's host (or
+/// the reserved "server" pseudo-host) — user files that merely contain
+/// a timestamp must sync normally.
+#[test]
+fn modified_copy_names_require_this_host() {
+    let host = current_host();
+    let ts = "2026-01-01_00-00-00";
+    // Engine backups in every documented shape.
+    assert!(is_modified_copy(&format!("doc.{host}.{ts}.txt")));
+    assert!(is_modified_copy(&format!("doc.{host}.{ts}")));
+    assert!(is_modified_copy(&format!("doc.{host}.{ts}.2.txt")));
+    assert!(is_modified_copy(&format!("doc.{host}.{ts}.2")));
+    assert!(is_modified_copy(&format!("doc.{host}.unknown-date.txt")));
+    // Server-snapshot backups (reserved pseudo-host).
+    assert!(is_modified_copy(&format!("doc.{SNAPSHOT_HOST}.{ts}.txt")));
+    // User files with timestamps are NOT backups.
+    assert!(!is_modified_copy("report.2026-01-01_10-00-00.pdf"));
+    assert!(!is_modified_copy(&format!("report.other-host.{ts}.pdf")));
+    assert!(!is_modified_copy(&format!("report.{ts}")));
+    assert!(!is_modified_copy("plain.txt"));
+    assert!(!is_modified_copy(&format!("plain.{host}.txt")));
 }
