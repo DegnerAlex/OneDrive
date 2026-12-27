@@ -84,9 +84,14 @@ export function FileTable(props: FileTableProps & {
     }
     return cmp * dir;
   });
+  // The header table carries no rows (items=[]) — its check-all state
+  // comes from the parent, computed against the REAL listing. The
+  // fallback (for a hypothetical combined render) derives it from the
+  // rows themselves.
   const allChecked =
-    sorted.length > 0 &&
-    sorted.every((item) => !props.uncheckedIds.includes(itemKey(item)));
+    props.allChecked ||
+    (sorted.length > 0 &&
+      sorted.every((item) => !props.uncheckedIds.includes(itemKey(item))));
 
   // Body-only props with safe defaults (the header table renders no
   // rows, so these are never used there).
