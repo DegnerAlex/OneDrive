@@ -42,8 +42,11 @@ RUN cargo install tauri-cli --version "^2.0.0" --locked && \
     mkdir -p /opt/cargo/registry && \
     chown -R ${UID:-1000}:${GID:-1000} /opt
 ENV CARGO_HOME=/opt/cargo \
-    RUSTUP_HOME=/opt/rustup \
-    PATH="/opt/cargo/bin:${PATH}"
+    RUSTUP_HOME=/opt/rustup
+# A fully explicit PATH: the old /root/.cargo/bin entry makes tools that
+# walk PATH (linuxdeploy during AppImage bundling) crash with EACCES —
+# /root is not traversable for the app's uid.
+ENV PATH="/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUN apt-get install -y \
     libwayland-client0 \
