@@ -1,3 +1,130 @@
+# Change Plan: Auth in Backend (OAuth 2.0 + PKCE in Rust, no MSAL token dependency)
+
+Source request: user — *"посмотри можно ли хранить токен авторизации в
+backend и обновлять его тоже через backend?"* → analysis: yes, via a
+standard OAuth code+PKCE flow in Rust (MSAL.js does not expose refresh
+tokens and renews via browser iframes — not portable). User approved
+recording as a plan.
+
+Status: PROPOSED — prerequisite for the tray plan's R2 upgrade
+(true windowless mode: the window can then be destroyed, not hidden).
+
+## 1. Current state
+
+- Tokens live ONLY in the webview: MSAL (`@azure/msal-browser`) keeps
+  its cache in localStorage; renewal goes through hidden iframes /
+  redirect; `acquireTokenSilent` never exposes the refresh token.
+- The webview feeds the engine (`sync_set_token` + `sync-need-token`
+  on 401 + a proactive refresh timer) — this is why the tray plan's R2
+  hides the window instead of destroying it.
+- The engine side is already token-agnostic (`token_slot` Arc +
+  `sync_set_token`), the Graph layer reads `graph_base()` config.
+
+## 2. Design
+
+### 2.1 Login (the ONLY interactive step)
+
+- `auth_login()` command: Rust builds the authorize URL (PKCE: 128-byte
+  verifier + S256 challenge; scopes as today incl. `offline_access`;
+  authority `…/common`) and opens it in the SYSTEM BROWSER, while a
+  short-lived loopback HTTP listener (`http://127.0.0.1:<ephemeral
+  port>/callback`) waits for the redirect.
+- The callback hands the `code` (+ `state` check) to Rust; Rust exchanges
+  it at the v2.0 token endpoint (`grant_type=authorization_code`) —
+  access/refresh tokens land in the backend; the browser tab closes
+  itself (a tiny inline "You can close this window" response).
+- System browser (not the webview) is deliberate: session-cookie reuse,
+  corporate SSO/Conditional Access behave exactly like onedrive.com.
+
+### 2.2 Storage (backend)
+
+- `auth.json` in the app data dir (next to `sync.sqlite`), mode 0600:
+  `refresh_token`, account identity (`home_account_id`, `name`,
+  `username`), issue timestamp. Access token stays in memory only.
+- On app start: load + refresh → the engine and the webview both get a
+  fresh access token without any user interaction. If the refresh token
+  is expired/revoked (~90 days of inactivity, password change): emit
+  `auth-required`, the tray shows "Sign-in required", opening the window
+  offers the login button again.
+- Logout: `auth_logout()` clears the file + memory and opens the Entra
+  logout page in the browser (frontend profile caches are cleared as
+  today).
+
+### 2.3 Refresh loop (backend)
+
+- One tokio task owns the token lifetime: proactive refresh at ~80 % of
+  `expires_in` (with backoff on transient errors), reactive refresh on
+  engine 401s — the engine calls `AuthState::invalidate()` in-process,
+  no event round-trip to the webview.
+- The engine keeps reading the same `token_slot` Arc; `AuthState`
+  writes into it — zero changes to the pass loop.
+- The `sync-need-token` event, the frontend refresh timer and the
+  45-minute push all disappear.
+
+### 2.4 Frontend
+
+- MSAL is removed entirely (`src/auth/msal.ts` deleted, no iframes, no
+  localStorage token cache).
+- `auth_access_token()` command serves the frontend's own Graph calls
+  (listing/search/profile): `graph.ts` fetches a token via invoke
+  instead of MSAL; the 30 s timeout logic stays.
+- Sign-in button → `auth_login()`; the app listens for
+  `auth-ready` (proceed to the browser as today) and `auth-required`
+  (show the signed-out screen with a login button).
+- Profile/avatar flow unchanged except the token source.
+
+### 2.5 Azure app registration (one-time prerequisite)
+
+- Add a redirect URI of the **"Mobile and desktop applications"**
+  platform — `http://localhost` (Entra accepts any loopback port for
+  this platform type). The existing `client_id` and scopes stay.
+
+## 3. Files touched
+
+- `src-tauri/src/auth/` (new module): `mod.rs` (state + refresh loop +
+  commands), `oauth.rs` (URL builder, PKCE, token exchange/refresh),
+  `store.rs` (`auth.json` load/save, 0600).
+- `src-tauri/src/lib.rs` — module init, command registration,
+  `auth-required`/`auth-ready` events.
+- `src-tauri/src/engine/mod.rs` — 401 handling switches from
+  `sync-need-token` to `AuthState::invalidate()` (one line).
+- `src/auth/msal.ts` — deleted; `src/components/graph.ts`, `App.tsx`,
+  `main.tsx` — token source and login flow switch.
+- `package.json` — `@azure/msal-browser` removed.
+
+## 4. Tests
+
+- `oauth.rs`: authorize-URL builder (PKCE challenge, scopes, state);
+  token exchange and refresh request shapes against a wiremock token
+  endpoint (success, error, 400 invalid_grant → auth-required).
+- `store.rs`: `auth.json` round-trip, 0600 permissions, corrupted file
+  → signed-out state (no crash).
+- `auth/mod.rs`: refresh loop (proactive tick, reactive invalidate,
+  backoff), `auth_access_token` returns a fresh token, logout clears
+  everything.
+- Engine: 401 → invalidate → next pass succeeds with the refreshed
+  token (replaces the `sync-need-token` flow).
+- Manual acceptance: login via the system browser, token persists
+  across app restarts with NO interaction, sync runs with the window
+  closed and destroyed, logout clears the session.
+
+## 5. Migration & rollout order
+
+- One-time re-login for the user (the MSAL cache is not convertible —
+  the RT is inaccessible by design).
+- Apply BEFORE the tray plan: after this lands, the tray plan's R2
+  upgrades from "hide the window" to "the window may be destroyed" and
+  the tray toggle works without a live webview.
+
+## 6. Risks
+
+- Refresh token on disk in plaintext — the standard trade-off of native
+  OneDrive-class clients; optional hardening: OS keyring crate later.
+- `common` multi-tenant authority + refresh tokens — standard behavior.
+- Entra policy changes (Conditional Access, session lifetime) can force
+  re-login — surfaced as `auth-required`, same UX as today's redirect
+  fallback.
+
 # Change Plan: System Tray Integration (status, background mode, window & sync control)
 
 Source request: user — tray icon that must: (1) show sync status,
