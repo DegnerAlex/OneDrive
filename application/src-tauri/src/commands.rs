@@ -261,36 +261,38 @@ fn file_uri(path: &str) -> String {
 
 /// Translate a CONTAINER sync path to the HOST path for portal calls.
 /// The sync folders are bind-mounted (`~/OneDrivePersonal:/srv/…`), so
-/// the host's portal cannot resolve `/srv/…` — the HOST prefix is taken
-/// straight from `/proc/mounts`, which records the source of every bind
-/// mount. No environment configuration needed; when the path is not a
+/// the host's portal cannot resolve `/srv/…`. `/proc/self/mountinfo`
+/// records every bind mount's root — the bind source path on the HOST
+/// filesystem — so the prefix is derived dynamically, with no
+/// environment configuration. When the path is not a
 /// bind mount (app runs natively) the path is used as-is.
 fn resolve_host_path(path: &str) -> String {
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     // Longest mount point that is a prefix of the path wins.
     let mut best: Option<(usize, String)> = None;
-    for line in mounts.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+    for line in info.lines() {
+        // "932 925 253:0 ROOT TARGET rw,... - fstype source ..."
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 5 {
             continue;
-        };
-        let source = unescape_mount_path(source);
+        }
+        let root = unescape_mount_path(fields[3]);
+        let target = unescape_mount_path(fields[4]);
         if target == path {
-            return source;
+            return root;
         }
         if path.starts_with(&format!("{target}/")) {
             if best.as_ref().map_or(true, |(len, _)| target.len() > *len) {
-                best = Some((target.len(), source));
+                best = Some((target.len(), root));
             }
         }
     }
     match best {
-        Some((len, source)) => format!("{source}{}", &path[len..]),
+        Some((len, root)) => format!("{root}{}", &path[len..]),
         None => path.to_string(),
     }
 }
 
-/// /proc/mounts escapes special characters octally (`\040` = space).
 fn unescape_mount_path(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let bytes = source.as_bytes();
