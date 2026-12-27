@@ -17,8 +17,9 @@
 use crate::engine::{SyncDirsConfig, SyncEngine, SyncSettings};
 use crate::graph::{DriveRef, http_client};
 use crate::shared_list::CachedSharedList;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State};
 
 /// Build the shared list in the background, cache it and emit
 /// "shared-list-updated" when done.
@@ -57,9 +58,19 @@ pub async fn sync_start(
     auth: State<'_, crate::auth::AuthState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    start_engine(&app, &engine, &auth, settings).await
+}
+
+/// The engine start shared by the command and the tray toggle.
+pub(crate) async fn start_engine(
+    app: &AppHandle,
+    engine: &SyncEngine,
+    auth: &crate::auth::AuthState,
+    settings: SyncSettings,
+) -> Result<(), String> {
     // Make sure a fresh access token is in the slot before the engine
     // reads it (a no-op when the auth loop just refreshed).
-    auth.shared().ensure_fresh(&app).await?;
+    auth.shared().ensure_fresh(app).await?;
     engine.running.store(false, Ordering::Relaxed);
     if let Some(handle) = engine
         .handle
@@ -87,7 +98,7 @@ pub async fn sync_start(
             engine.renames.clone(),
             crate::auth::AuthState(auth.shared()),
         ),
-        app,
+        app.clone(),
         engine.running.clone(),
     ));
     *engine.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
@@ -137,6 +148,12 @@ pub async fn sync_resync(engine: State<'_, SyncEngine>, app: AppHandle) -> Resul
 /// Stop the background sync engine.
 #[tauri::command]
 pub async fn sync_stop(engine: State<'_, SyncEngine>) -> Result<(), String> {
+    stop_engine(&engine);
+    Ok(())
+}
+
+/// The engine stop shared by the command and the tray toggle.
+pub(crate) fn stop_engine(engine: &SyncEngine) {
     engine.running.store(false, Ordering::Relaxed);
     if let Some(handle) = engine
         .handle
@@ -146,7 +163,34 @@ pub async fn sync_stop(engine: State<'_, SyncEngine>) -> Result<(), String> {
     {
         handle.abort();
     }
-    Ok(())
+}
+
+/// Read the persisted sync settings from the store file (the same
+/// `onedrive.json` the frontend uses) — the tray toggle's data source.
+pub(crate) fn sync_settings_from_store<R: Runtime>(
+    app: &AppHandle<R>,
+) -> SyncSettings {
+    use tauri_plugin_store::StoreExt;
+    let empty = serde_json::json!({});
+    let read = |key: &str| -> Value {
+        app.store("onedrive.json")
+            .ok()
+            .and_then(|store| store.get(key))
+            .unwrap_or_else(|| empty.clone())
+    };
+    let dirs = read("syncDirs");
+    SyncSettings {
+        my_files_dir: dirs["my-files"].as_str().map(str::to_string),
+        shared_with_me_dir: dirs["shared-with-me"].as_str().map(str::to_string),
+        excluded_ids: read("uncheckedSyncIds")
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// Stream a drive item to an arbitrary local path (the save dialog).

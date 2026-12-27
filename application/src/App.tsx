@@ -150,6 +150,14 @@ export default class App extends Component<AppProps, AppState> {
         const p = event.payload as { file: string; reason: string };
         this.pushNotice(`${p.file}: ${p.reason}`);
       }),
+      // The tray toggle drives the engine directly (it works with the
+      // main window closed) — keep the UI and the persisted flag in
+      // sync with the tray's decision.
+      listen<boolean>("sync-state-changed", (event) => {
+        const running = Boolean(event.payload);
+        this.setState({ syncRunning: running });
+        void setSetting(SYNC_RUNNING_SETTING_KEY, running);
+      }),
     );
     void this.initializeAuth();
   }

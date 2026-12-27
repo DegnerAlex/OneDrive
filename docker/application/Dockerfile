@@ -33,7 +33,17 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustup update
 
 RUN cargo install tauri-cli --version "^2.0.0" --locked && \
-    cargo install create-tauri-app --locked
+    cargo install create-tauri-app --locked && \
+    # Move the Rust toolchain out of /root (0700): the container runs the
+    # app as the HOST user (uid 1000) so the tray indicator can talk to
+    # the host session bus — /root is not traversable for it.
+    mv /root/.cargo /opt/cargo && \
+    mv /root/.rustup /opt/rustup && \
+    mkdir -p /opt/cargo/registry && \
+    chown -R ${UID:-1000}:${GID:-1000} /opt
+ENV CARGO_HOME=/opt/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH="/opt/cargo/bin:${PATH}"
 
 RUN apt-get install -y \
     libwayland-client0 \

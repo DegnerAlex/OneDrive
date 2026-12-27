@@ -23,6 +23,7 @@ mod hash;
 mod manifest;
 mod shared_list;
 mod task;
+pub(crate) mod tray;
 
 // The Graph helpers keep their canonical `crate::graph` path.
 pub use components::graph;
@@ -33,6 +34,11 @@ use shared_list::SharedListCache;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // A second launch must not start a second engine on the same
+            // sync folders — focus the existing window instead.
+            crate::tray::open_main(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -68,6 +74,7 @@ pub fn run() {
                 auth_state.shared(),
                 app.handle().clone(),
             ));
+            tray::setup(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -88,6 +95,15 @@ pub fn run() {
             commands::open_local_file,
             commands::local_path_for_item
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| match event {
+            // Closing the LAST window (the tray keeps the app alive) must
+            // not terminate the process; an explicit app.exit(0) from the
+            // tray passes a code and terminates normally.
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                api.prevent_exit();
+            }
+            _ => {}
+        });
 }

@@ -37,6 +37,11 @@ services:
     build:
       context: ./
       dockerfile: docker/application/Dockerfile
+    # Run as the HOST user: the tray indicator talks to the host session
+    # bus, which accepts connections only from its owner (uid 1000) — a
+    # root-run process gets "Connection reset by peer" on the tray
+    # handshake. Build artifacts are pre-chowned to this uid.
+    user: "${UID:-1000}:${GID:-1000}"
     environment:
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
@@ -75,9 +80,12 @@ services:
       - ./application:/srv:cached
 
       - ~/.local/share/:/root/.local/share/
+      # WebKitGTK writes its shader/webview cache under $HOME/.cache —
+      # must be writable for the host-user uid the app now runs as.
+      - ~/.cache/:/root/.cache/
       # Persistent cargo registry: gen/android references crates by absolute
       # registry paths, which must survive across `docker compose run` sessions.
-      - cargo-registry:/root/.cargo/registry
+      - cargo-registry:/opt/cargo/registry
     # AMD GPU (Cezanne) on the host: Vulkan via RADV + OpenCL via Mesa.
     # For ROCm/OpenCL compute, add docker-compose.amd.yaml on top of this file.
     ports:
