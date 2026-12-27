@@ -18,7 +18,6 @@ use crate::engine::{SyncDirsConfig, SyncEngine, SyncSettings};
 use crate::graph::{DriveRef, http_client};
 use crate::shared_list::CachedSharedList;
 use serde_json::Value;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::Ordering;
 use log::info;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -259,93 +258,6 @@ fn file_uri(path: &str) -> String {
         }
     }
     out
-}
-
-/// One-time migration: settings and manifest rows saved while the app
-/// ran in the container hold non-existent paths (`/srv/…`, old
-/// mountinfo artifacts like `//sensey/…`). For every path that does not
-/// exist on disk but `<HOME>/<basename>` does, rewrite it to the home
-/// path — IDENTICAL in the container and in a native prod run, and
-/// always ABSOLUTE. Stale pool tasks (old payloads) are dropped; the
-/// next pass re-decides everything with the fresh rows.
-pub(crate) fn migrate_container_paths(app: &tauri::AppHandle) {
-    use crate::manifest::{manifest_rows_for_view, manifest_upsert_file, open_manifest_db};
-    use crate::task::{pool_all, pool_remove};
-    use tauri_plugin_store::StoreExt;
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
-    if !home.starts_with('/') {
-        return; // absolute paths only
-    }
-    let home = home.trim_end_matches('/').to_string();
-
-    // --- settings: syncDirs ---
-    if let Ok(store) = app.store("onedrive.json") {
-        if let Some(Value::Object(dirs)) = store.get("syncDirs") {
-            let mut migrated = serde_json::Map::new();
-            let mut changed = false;
-            for (key, value) in dirs {
-                if let Some(p) = value.as_str() {
-                    let basename = p.rsplit('/').next().unwrap_or_default().to_string();
-                    let home_variant = format!("{home}/{basename}");
-                    let replacement = if std::fs::metadata(p).is_ok() {
-                        None
-                    } else if !basename.is_empty()
-                        && std::fs::metadata(&home_variant).is_ok()
-                    {
-                        changed = true;
-                        Some(home_variant)
-                    } else {
-                        None
-                    };
-                    migrated.insert(
-                        key.clone(),
-                        Value::String(replacement.unwrap_or_else(|| p.to_string())),
-                    );
-                } else {
-                    migrated.insert(key, value);
-                }
-            }
-            if changed {
-                let _ = store.set("syncDirs", Value::Object(migrated));
-                let _ = store.save();
-                info!("settings: migrated legacy container paths to home paths");
-            }
-        }
-    }
-
-    // --- manifest rows: local_path prefixes ---
-    let conn = match open_manifest_db(app) {
-        Ok(c) => Arc::new(StdMutex::new(c)),
-        Err(_) => return,
-    };
-    let mut manifest_changed = false;
-    for view in ["my-files", "shared-with-me"] {
-        for mut row in manifest_rows_for_view(&conn, view) {
-            if !row.local_path.starts_with("/srv/") {
-                continue;
-            }
-            let new_path = format!("{home}{}", &row.local_path[4..]);
-            if !std::path::Path::new(&new_path).is_absolute()
-                || !std::fs::metadata(&new_path).is_ok()
-            {
-                continue;
-            }
-            row.local_path = new_path;
-            manifest_upsert_file(&conn, &row);
-            manifest_changed = true;
-        }
-    }
-    if !manifest_changed {
-        return;
-    }
-    info!("manifest: migrated legacy container paths to home paths");
-    // Stale tasks reference the old paths in their payloads — drop them;
-    // the next pass re-decides every file from the fresh rows.
-    for task in pool_all(&conn) {
-        pool_remove(&conn, &task.file_key);
-    }
 }
 
 /// Open a URI through the HOST session: xdg-desktop-portal first (the

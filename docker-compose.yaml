@@ -24,12 +24,6 @@ services:
     # handshake. Build artifacts are pre-chowned to this uid.
     user: "${UID:-1000}:${GID:-1000}"
     environment:
-      # FIXED home path = the native prod home: every persisted path
-      # (app data, settings, sync folders) is IDENTICAL in the container
-      # and in a native run — no container-specific or shell-dependent
-      # paths anywhere (a stable HOME is what makes the session survive
-      # restarts).
-      - HOME=/home/${USER}
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
       # The session bus serves several host-desktop integrations: the
