@@ -61,6 +61,13 @@ pub(crate) fn token_url() -> String {
 pub(crate) const SCOPES: &str =
     "User.Read Files.ReadWrite Files.ReadWrite.All Sites.ReadWrite.All offline_access";
 
+/// The authorize request additionally asks for identity scopes so the
+/// token response ALWAYS carries an id_token (account identity without
+/// extra round-trips).
+pub(crate) fn authorize_scopes() -> String {
+    format!("openid profile {SCOPES}")
+}
+
 /// base64url without padding (PKCE / JWT alphabet).
 fn b64url_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -110,9 +117,8 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 64 random bytes from the OS entropy source → base64url verifier;
-/// the challenge is its SHA-256 (S256 method).
-pub(crate) fn pkce_pair() -> (String, String) {
+/// 64 random bytes from the OS entropy source → base64url string.
+fn random_b64() -> String {
     let mut bytes = vec![0u8; 64];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| {
@@ -120,9 +126,20 @@ pub(crate) fn pkce_pair() -> (String, String) {
             f.read_exact(&mut bytes)
         })
         .expect("entropy source unavailable");
-    let verifier = b64url_encode(&bytes);
+    b64url_encode(&bytes)
+}
+
+/// PKCE pair: the verifier is random base64url, the challenge its
+/// SHA-256 (S256 method).
+pub(crate) fn pkce_pair() -> (String, String) {
+    let verifier = random_b64();
     let digest = Sha256::digest(verifier.as_bytes());
     (verifier, b64url_encode(&digest))
+}
+
+/// The anti-forgery `state` of the authorize request.
+pub(crate) fn random_state() -> String {
+    random_b64()
 }
 
 /// The interactive sign-in URL the system browser opens.
@@ -137,7 +154,7 @@ pub(crate) fn authorize_url(
         auth_base(),
         urlencode(client_id),
         urlencode(redirect_uri),
-        urlencode(SCOPES),
+        urlencode(&authorize_scopes()),
         challenge,
         state
     )

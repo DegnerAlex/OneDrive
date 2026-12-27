@@ -20,7 +20,7 @@
 pub(crate) mod oauth;
 pub(crate) mod store;
 
-use crate::components::graph::now_ms;
+use crate::components::graph::{field_str, now_ms};
 use log::{info, warn};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -43,6 +43,11 @@ pub(crate) struct AuthInner {
     file_path: StdMutex<PathBuf>,
     /// Wakes the refresh loop when a 401 invalidates the token.
     notify: tokio::sync::Notify,
+    /// Serializes token-endpoint refreshes: parallel callers (boot
+    /// burst: loop + sync_start + auth_access_token) would race on the
+    /// ROTATING refresh token — Entra invalidates the old one, so the
+    /// loser of a parallel refresh fails with invalid_grant.
+    refreshing: tokio::sync::Mutex<()>,
     /// Last signed-in state we EMITTED — events fire on transitions only.
     emitted: StdMutex<Option<bool>>,
 }
@@ -59,6 +64,7 @@ impl AuthState {
             account: StdMutex::new(None),
             file_path: StdMutex::new(file_path.clone()),
             notify: tokio::sync::Notify::new(),
+            refreshing: tokio::sync::Mutex::new(()),
             emitted: StdMutex::new(None),
         };
         if let Some(file) = store::load(&file_path) {
@@ -103,14 +109,6 @@ impl AuthInner {
         self.redirect_uri.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn auth_file(&self) -> AuthFileSnapshot {
-        AuthFileSnapshot {
-            refresh: self.refresh.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            account: self.account.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            path: self.file_path.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-        }
-    }
-
     /// Force the next `ensure_fresh` to renew (engine 401 handling).
     pub(crate) fn invalidate(&self) {
         *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -124,19 +122,19 @@ impl AuthInner {
     /// Emit `auth-ready` / `auth-required` on TRANSITIONS only.
     async fn emit_state<R: Runtime>(&self, app: &AppHandle<R>) {
         let signed_in = self.signed_in();
-        let changed = *self.emitted.lock().unwrap_or_else(|p| p.into_inner()) != Some(signed_in);
+        let account = self.account.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let ready = signed_in && account.is_some();
+        let changed = *self.emitted.lock().unwrap_or_else(|p| p.into_inner()) != Some(ready);
         if !changed {
             return;
         }
-        *self.emitted.lock().unwrap_or_else(|p| p.into_inner()) = Some(signed_in);
-        if signed_in {
-            let account = self.account.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            if let Some(a) = account {
-                let _ = app.emit(
-                    "auth-ready",
-                    json!({ "account_id": a.id, "name": a.name, "username": a.username }),
-                );
-            }
+        *self.emitted.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
+        if ready {
+            let a = account.as_ref().unwrap();
+            let _ = app.emit(
+                "auth-ready",
+                json!({ "account_id": a.id, "name": a.name, "username": a.username }),
+            );
         } else {
             let _ = app.emit("auth-required", ());
         }
@@ -156,6 +154,20 @@ impl AuthInner {
             });
         if let Some(token) = cached {
             self.emit_state(app).await;
+            return Ok(token);
+        }
+        // Serialize refreshes and re-check: another caller may have
+        // renewed while we waited on the lock.
+        let _refresh_guard = self.refreshing.lock().await;
+        let cached = self
+            .access
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|(token, expires_at)| {
+                (*expires_at > now_ms() + 60_000).then(|| token.clone())
+            });
+        if let Some(token) = cached {
             return Ok(token);
         }
         let refresh_token = self
@@ -207,32 +219,58 @@ impl AuthInner {
             ));
         }
         *self.token_slot.lock().unwrap_or_else(|p| p.into_inner()) = tokens.access_token.clone();
-        let mut snapshot = self.auth_file();
+        // The refresh token is authoritative from here on: update the
+        // in-memory copy (the loop depends on it) AND persist it.
         if let Some(rt) = &tokens.refresh_token {
-            snapshot.refresh = Some(rt.clone());
+            *self.refresh.lock().unwrap_or_else(|p| p.into_inner()) = Some(rt.clone());
         }
-        if let Some(id_token) = &tokens.id_token {
-            if let Some(account) = oauth::account_from_id_token(id_token) {
-                snapshot.account = Some(account);
+        // Account identity: from the id_token when present, otherwise
+        // one Graph /me call with the fresh access token.
+        let mut account = self.account.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if account.is_none() {
+            if let Some(id_token) = &tokens.id_token {
+                if let Some(a) = oauth::account_from_id_token(id_token) {
+                    account = Some(a);
+                }
             }
         }
-        if let Some(rt) = &snapshot.refresh {
-            if let Some(account) = &snapshot.account {
-                store::save(
-                    &snapshot.path,
-                    &store::AuthFile {
-                        refresh_token: rt.clone(),
-                        account_id: account.id.clone(),
-                        account_name: account.name.clone(),
-                        account_username: account.username.clone(),
-                    },
-                )?;
-                *self.account.lock().unwrap_or_else(|p| p.into_inner()) = Some(oauth::Account {
-                    id: account.id.clone(),
-                    name: account.name.clone(),
-                    username: account.username.clone(),
-                });
+        if account.is_none() {
+            match crate::graph::http_client()
+                .get("https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName")
+                .bearer_auth(&tokens.access_token)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(me) = resp.json::<Value>().await {
+                        account = Some(oauth::Account {
+                            id: field_str(&me, "id").unwrap_or_default().to_string(),
+                            name: field_str(&me, "displayName").unwrap_or_default().to_string(),
+                            username: field_str(&me, "userPrincipalName")
+                                .or(field_str(&me, "mail"))
+                                .unwrap_or_default()
+                                .to_string(),
+                        });
+                    }
+                }
+                _ => {}
             }
+        }
+        let file_path = self.file_path.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(rt) = self.refresh.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            store::save(
+                &file_path,
+                &store::AuthFile {
+                    refresh_token: rt,
+                    account_id: account.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+                    account_name: account.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                    account_username: account
+                        .as_ref()
+                        .map(|a| a.username.clone())
+                        .unwrap_or_default(),
+                },
+            )?;
+            *self.account.lock().unwrap_or_else(|p| p.into_inner()) = account;
         }
         info!("auth: access token refreshed (expires in {}s)", tokens.expires_in);
         self.emit_state(app).await;
@@ -251,12 +289,6 @@ impl AuthInner {
             .unwrap_or(0);
         (remaining * 4 / 5).clamp(60_000, 30 * 60_000) as u64
     }
-}
-
-struct AuthFileSnapshot {
-    refresh: Option<String>,
-    account: Option<oauth::Account>,
-    path: PathBuf,
 }
 
 /// The background refresh loop: proactive ticks, reactive invalidation
@@ -312,7 +344,7 @@ pub async fn auth_login<R: Runtime>(
         return Err("auth not configured: no client id".into());
     }
     let (verifier, challenge) = oauth::pkce_pair();
-    let state = oauth::pkce_pair().0;
+    let state = oauth::random_state();
     let redirect_uri = inner.redirect_uri();
     if redirect_uri.is_empty() {
         return Err("auth not configured: no redirect uri".into());
@@ -342,11 +374,9 @@ pub async fn auth_login<R: Runtime>(
     .inner_size(420.0, 580.0)
     .resizable(true)
     .on_navigation(move |url| {
-        // Entra redirects to the registered URI with ?code=...&state=...:
-        // capture the code and cancel the navigation (the URL would 404
-        // — nothing listens on it).
-        // The redirect lands on the registered URI with ?code=...
-        // (response_mode=query) — capture it and cancel the navigation.
+        // The redirect lands on the registered URI with ?code=...&state=...
+        // (response_mode=query): capture the code and CANCEL the
+        // navigation — the URL points nowhere and would 404.
         if url.as_str().starts_with(&redirect_prefix) && url.query().is_some() {
             let mut code = None;
             let mut state_ok = false;
@@ -414,20 +444,12 @@ pub async fn auth_logout<R: Runtime>(
     auth: State<'_, AuthState>,
 ) -> Result<(), String> {
     let inner = auth.shared();
-    let account = inner.account.lock().unwrap_or_else(|p| p.into_inner()).clone();
     *inner.refresh.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *inner.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *inner.account.lock().unwrap_or_else(|p| p.into_inner()) = None;
     store::clear(&inner.file_path.lock().unwrap_or_else(|p| p.into_inner()));
     inner.emit_state(&app).await;
     info!("auth: signed out");
-    if let Some(a) = account {
-        let url = format!(
-            "{}/common/oauth2/v2.0/logout?post_logout_redirect_uri=",
-            oauth::auth_base()
-        );
-        let _ = url; // Entra logout without a registered post-logout redirect:
-        let _ = a;  // the browser tab shows Microsoft's signed-out page.
-    }
     Ok(())
 }
 
