@@ -363,7 +363,27 @@ fn open_via_host(uri: &str, local_fallback: Option<&str>) -> Result<(), String> 
         .unwrap_or("1000")
         .to_string();
 
+    // setpriv is ONLY for a root-run process dropping privileges to the
+    // bus owner. The app now runs AS the host user (uid 1000) — setpriv
+    // would fail (setgroups is not permitted for non-root) and is
+    // unnecessary.
     let run = |prog: &str, args: &[&str]| -> Result<std::process::Output, String> {
+        let same_uid = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .and_then(|addr| {
+                addr.split("/run/user/")
+                    .nth(1)
+                    .and_then(|rest| rest.split('/').next())
+                    .map(|bus_uid| bus_uid.to_string())
+            })
+            .map(|bus_uid| bus_uid == uid)
+            .unwrap_or(true);
+        if same_uid {
+            return Command::new(prog)
+                .args(args)
+                .output()
+                .map_err(|e| format!("spawn {prog} failed: {e}"));
+        }
         Command::new("setpriv")
             .args(["--reuid", &uid, "--regid", &uid, "--clear-groups"])
             .arg(prog)
