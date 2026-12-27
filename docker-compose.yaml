@@ -24,6 +24,12 @@ services:
     # handshake. Build artifacts are pre-chowned to this uid.
     user: "${UID:-1000}:${GID:-1000}"
     environment:
+      # FIXED home path = the native prod home: every persisted path
+      # (app data, settings, sync folders) is IDENTICAL in the container
+      # and in a native run — no container-specific or shell-dependent
+      # paths anywhere (a stable HOME is what makes the session survive
+      # restarts).
+      - HOME=/home/${USER}
       - XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}
       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
       # The session bus serves several host-desktop integrations: the
@@ -46,13 +52,18 @@ services:
       # full host runtime dir + session bus: lets the opener plugin
       # ("Search" in the selection menu) launch the HOST's default browser
       - ${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}
-      - ~/OneDrivePersonal:/srv/OneDrivePersonal:cached
-      - ~/OneDriveTeam:/srv/OneDriveTeam:cached
       - ./application:/srv:cached
-      - ~/.local/share/:/root/.local/share/
-      # WebKitGTK writes its shader/webview cache under $HOME/.cache —
-      # must be writable for the host-user uid the app now runs as.
-      - ~/.cache/:/root/.cache/
+      # Everything the app persists is mounted at IDENTICAL paths, so
+      # settings, app data and sync folders are shared with a native
+      # prod run — no container-specific paths anywhere.
+      # Host-side paths use ~ (no shell-env dependency); container-side
+      # paths mirror the native layout (HOME=/home/<user> set below) so
+      # app data, settings and sync folders are IDENTICAL to a native
+      # prod run.
+      - ~/.local/share:/home/${USER}/.local/share
+      - ~/.cache:/home/${USER}/.cache
+      - ~/OneDrivePersonal:/home/${USER}/OneDrivePersonal
+      - ~/OneDriveTeam:/home/${USER}/OneDriveTeam
       # Persistent cargo registry: gen/android references crates by absolute
       # registry paths, which must survive across `docker compose run` sessions.
       - cargo-registry:/opt/cargo/registry

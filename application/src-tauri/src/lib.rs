@@ -75,6 +75,7 @@ pub fn run() {
                 app.handle().clone(),
             ));
             tray::setup(app.handle())?;
+            commands::migrate_container_paths(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -19,6 +19,7 @@ use crate::graph::{DriveRef, http_client};
 use crate::shared_list::CachedSharedList;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
+use log::info;
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 /// Build the shared list in the background, cache it and emit
@@ -257,6 +258,36 @@ fn file_uri(path: &str) -> String {
         }
     }
     out
+}
+
+/// One-time migration: settings saved while the app ran in the
+/// container hold `/srv/…` sync-folder paths (the old bind-mount
+/// layout). Rewrite them to the real host paths via mountinfo so the
+/// stored settings work identically in a container and natively.
+pub(crate) fn migrate_container_paths<R: Runtime>(app: &AppHandle<R>) {
+    use tauri_plugin_store::StoreExt;
+    let Ok(store) = app.store("onedrive.json") else {
+        return;
+    };
+    let Some(Value::Object(dirs)) = store.get("syncDirs") else {
+        return;
+    };
+    let mut migrated = serde_json::Map::new();
+    let mut changed = false;
+    for (key, value) in dirs {
+        if let Some(p) = value.as_str() {
+            let host = resolve_host_path(p);
+            changed |= host != p;
+            migrated.insert(key.clone(), Value::String(host));
+        } else {
+            migrated.insert(key, value);
+        }
+    }
+    if changed {
+        let _ = store.set("syncDirs", Value::Object(migrated));
+        let _ = store.save();
+        info!("settings: migrated legacy container paths to host paths");
+    }
 }
 
 /// Translate a CONTAINER sync path to the HOST path for portal calls.
