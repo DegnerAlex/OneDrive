@@ -5,88 +5,106 @@ Source request: user — tray icon that must: (1) show sync status,
 open the main window, (4) offer a button to stop/start sync,
 (5) show whether sync is running or stopped.
 
-Status: PROPOSED — updated against the CURRENT code (backend auth
-applied; the app runs natively on Wayland).
+Status: PROPOSED — updated for the backend-auth architecture: the main
+window is DESTROYED on close (no hidden webview) — the tray, engine and
+token lifecycle are fully Rust-side.
 
 ## 1. Current state (code-checked)
 
 - **Backend auth is live**: tokens, the refresh loop and the durable
   session (`auth.json`) live in the Rust `auth` module; the engine runs
-  with no webview at all. `sync_start` no longer takes a token — it
-  awaits `ensure_fresh` and reads the token slot.
-- **Two window labels exist**: the main window (tauri.conf, title
-  "onedrive", label "main") and the login window `"signin"` (created by
-  `auth_login`, closes itself on completion). Close-to-tray logic must
-  only intercept the MAIN window.
+  with no webview at all. `sync_start` awaits `ensure_fresh` and reads
+  the token slot — no webview involved.
+- **Two window labels**: the main window (tauri.conf, title "onedrive",
+  label "main") and the login window `"signin"` (created by
+  `auth_login`, closes itself). Close handling applies to the main
+  window only.
 - No tray yet: closing the main window exits the app
-  (last-window-close default), killing the background engine.
-- `tauri` has no `tray-icon` feature; no single-instance guard (a
-  second launch would start a second engine on the same folders).
-- Settings persistence is frontend-owned: `handleToggleSync` stores
-  `syncRunning` (Tauri store) and calls `sync_start`/`sync_stop`; the
-  store also has a Rust-side API (`StoreExt`) if the tray ever needs to
-  read/write settings itself.
-- The frontend already renders sync state (`syncRunning`,
-  `syncCurrent`, progress phases) and listens for `auth-ready` /
-  `auth-required` — the tray controller reuses exactly these signals.
+  (last-window-close default), killing the background engine. The app
+  exit needs `RunEvent::ExitRequested` prevention (code `None` =
+  window-close initiated; an explicit `app.exit(0)` passes a code and
+  is not prevented).
+- `tauri` has no `tray-icon` feature; no single-instance guard.
+- Settings live in the store file `onedrive.json` (app data dir; the
+  frontend uses keys `syncRunning`, `syncDirs` = `{my-files,
+  shared-with-me}`, `uncheckedSyncIds`) — the store plugin exposes a
+  Rust-side API (`StoreExt`) with the same base dir and keys.
+- The engine already emits the tray's data: `sync-progress-percent`
+  (phase, percent, done/total) and `sync-current` (file being
+  transferred) — Rust-side listeners (`app.listen_any`) can drive the
+  tray without touching the frontend.
+- The frontend toggle flow (`handleToggleSync`) persists `syncRunning`
+  and calls `sync_start`/`sync_stop` — after the refactor these wrap
+  shared plain-Rust functions the tray reuses.
 - The app runs natively on Wayland (KDE): the tray uses the
-  StatusNotifierItem protocol (appindicator) — present in KDE Plasma;
+  StatusNotifierItem protocol (appindicator) — provided by KDE Plasma;
   the container only builds, the dev app runs on the host.
 
 ## 2. Design
 
-### R1+R5 — status display (icon + tooltip)
+### R2 — run without an open window (destroy, don't hide)
 
-- Tray built Rust-side in `lib.rs` setup (`tauri::tray::TrayIconBuilder`,
-  enabling the `tray-icon` feature): icon + tooltip + a small menu.
-- Three states, driven by ONE authoritative signal — the engine state:
-  - **Running, idle** — colored icon, tooltip "Sync running";
-  - **Running, pass in progress** — same icon, tooltip "Syncing: <file>"
-    (fed by the existing `sync-current` / pass-phase events);
-  - **Stopped** — grayscale icon, tooltip "Sync stopped" (also when
-    signed out: `auth-required` → stopped).
-- Assets: two 32×32 PNG variants committed under `src-tauri/icons/`
+- Closing the main window DESTROYS the webview (no prevent_close): the
+  frontend state dies with it and is rebuilt on the next open (boot:
+  `auth_status` → signed-in UI; store-restored settings).
+- The app must NOT exit: `.build()` + `.run(|app, event| ...)` and
+  `RunEvent::ExitRequested { code: None, .. } → api.prevent_exit()`
+  (a window-close initiated exit passes no code; the tray's explicit
+  `app.exit(0)` does and terminates normally).
+- The engine, auth refresh loop and tray all live in Rust and continue.
+
+### R1+R5 — status display (icon + tooltip), Rust-side state
+
+- Tray built in `lib.rs` setup (`tauri::tray::TrayIconBuilder`,
+  `tray-icon` feature): icon + tooltip + menu.
+- State is driven ENTIRELY in Rust (no frontend controller):
+  - **running** — the `SyncEngine.running` flag (Arc, managed): set by
+    `start_engine`/`stop_engine` (both the commands and the tray
+    toggle go through them);
+  - **busy + label** — `app.listen_any("sync-progress-percent")`
+    (phase != "idle" → busy) and `app.listen_any("sync-current")`
+    (the file label): the same emissions the status bar already
+    consumes;
+  - **signed-out** — `AuthState` reports it: with no session the tray
+    shows "stopped / sign-in required" and "Start sync" fails fast
+    with a clear error.
+- Three presentation states: **Running, idle** (colored icon, tooltip
+  "Sync running"); **Running, pass in progress** (tooltip "Syncing:
+  <file>"); **Stopped** (grayscale icon, tooltip "Sync stopped").
+- Assets: two 32×32 PNG variants under `src-tauri/icons/`
   (`tray-running.png`, `tray-paused.png` — grayscale derived from the
-  existing app icon).
-- State → (icon, tooltip, menu label) mapping lives in one pure Rust
-  function (unit-tested); the tray is updated by a new command
-  `tray_update_state(running, busy, label)` invoked by the frontend
-  controller on every state change (throttled like the status bar).
-
-### R2 — run without an open window
-
-- `WindowEvent::CloseRequested` on the MAIN window only (the `"signin"`
-  window must keep closing normally) → `api.prevent_close()` + **hide**
-  the window; the webview keeps running hidden (settings persistence
-  and listeners stay alive).
-- The engine syncs regardless of window visibility (Rust-side task).
-- After Auth in Backend, even DESTROYING the webview is survivable —
-  the tray, engine and token lifecycle are fully Rust-side; the hidden
-  webview is kept because it is cheap and preserves the settings-write
-  path. A "quit webview" mode is a possible follow-up.
-- The tray "Quit" item exits the app explicitly (`app.exit()`).
+  app icon).
+- State → (icon, tooltip, menu label) mapping: one pure Rust function
+  (unit-tested), applied through the managed `TrayState` handle.
 
 ### R3 — open the main window
 
-- Menu item "Open OneDrive" → `window.show()` + `set_focus()` (label
-  "main"; the "signin" login window is not part of this flow).
+- Menu item "Open OneDrive":
+  - the window object still exists but hidden → `show()` + `set_focus()`;
+  - the window was destroyed (closed earlier) → recreate it with
+    `WebviewWindowBuilder::from_config(app, &config.windows[0])` — the
+    frontend boots fresh (auth status, store-restored settings).
 - `tauri-plugin-single-instance` (new dependency): a second launch
   focuses/shows the existing window instead of starting a second engine
   on the same sync folders.
 
-### R4 — stop/start sync from the tray
+### R4 — stop/start sync from the tray (Rust-direct)
 
-- Menu item "Stop sync" / "Start sync" (label follows the state) →
-  emits `tray-toggle-sync` to the webview; the FRONTEND runs its
-  existing toggle flow (`handleToggleSync`: persist `syncRunning`,
-  call `sync_start` / `sync_stop`) — one source of truth for settings.
-  Signed-out: the frontend ignores the toggle (no account → the engine
-  cannot start), the tray stays "stopped".
-- The tray reflects the authoritative result via `tray_update_state`
-  (an engine start failure flips the tray back to "stopped" + the error
-  surfaces in the UI as today). With backend auth, a Rust-direct toggle
-  (store Rust API + direct engine control) is possible as a follow-up
-  if tray-only operation with a destroyed webview is wanted.
+- Refactor: the bodies of the `sync_start`/`sync_stop` commands move
+  into plain-Rust `start_engine(...)` / `stop_engine(...)` (the commands
+  become thin wrappers) — the tray toggle calls the same functions.
+- The tray toggle (menu item):
+  1. reads `syncRunning` (+ `syncDirs`, `uncheckedSyncIds` when
+     starting) from the store Rust API;
+  2. flips the flag and persists it;
+  3. starts/stops the engine via the shared functions;
+  4. emits `sync-state-changed` so an OPEN frontend keeps its UI in
+     sync (the frontend adds one listener setting `syncRunning`).
+- Signed-out: `start_engine` fails on `ensure_fresh` ("not signed in")
+  — the tray stays "stopped"; the menu item could show
+  "Sign in required" via the auth state.
+- The frontend toggle path is unchanged and converges on the same
+  functions, so both entry points stay consistent.
 
 ### Menu
 
@@ -101,27 +119,29 @@ Quit
 ## 3. Files touched
 
 - `src-tauri/Cargo.toml` — `tray-icon` feature, `tauri-plugin-single-instance`.
-- `src-tauri/src/lib.rs` — tray setup, close-to-tray on the main window,
-  single-instance, `tray_update_state` command registration,
-  `tray-toggle-sync` event.
-- `src-tauri/src/tray.rs` (new) — menu construction, the pure
-  state→presentation mapping, update logic.
+- `src-tauri/src/lib.rs` — `.build()` + `.run(RunEvent)` with exit
+  prevention, tray setup, single-instance, main-window close handling.
+- `src-tauri/src/tray.rs` (new) — `TrayState` (managed handle: icon,
+  menu items, tooltip), the pure state→presentation mapping, the
+  `listen_any` hooks, the toggle handler.
+- `src-tauri/src/commands.rs` — `start_engine`/`stop_engine` extraction.
 - `src-tauri/icons/tray-running.png`, `tray-paused.png` (new assets).
-- `src/App.tsx` — tray state controller: invoke `tray_update_state` on
-  running/busy/label changes; listen for `tray-toggle-sync` and reuse
-  `handleToggleSync` (sign-out aware: stopped while `auth-required`).
+- `src/App.tsx` — one listener for `sync-state-changed` (tray-driven
+  toggle syncs the UI); no tray controller needed (the state is
+  Rust-side).
 
 ## 4. Tests
 
-- Rust: the pure state→(icon, tooltip, menu label) mapping —
-  running/idle, running/busy, stopped, signed-out (mock_app style, as
-  in the auth module tests).
-- Frontend: the tray controller's throttling/state reduction (pure
-  function).
+- Rust: the pure state→(icon, tooltip, menu label) mapping — running
+  idle/busy, stopped, signed-out; the toggle handler against the store
+  Rust API (mock settings: flip → persisted → engine started/stopped).
+- Existing engine tests keep passing (`start_engine`/`stop_engine` are
+  the same code paths).
 - Manual acceptance checklist (real desktop):
-  1. close the window → app keeps running, tray icon present, sync
-     continues;
-  2. tray "Open OneDrive" → the window reappears;
+  1. close the window → webview destroyed, app keeps running, tray icon
+     present, sync continues;
+  2. tray "Open OneDrive" → the window is recreated and boots straight
+     to the signed-in UI;
   3. tray "Stop sync" → engine stops, tray shows the paused icon and
      "Start sync"; the stopped state persists across restarts;
   4. tray "Start sync" → engine runs again, tray flips back;
