@@ -49,17 +49,21 @@ The development environment runs entirely in Docker containers (no host Rust/Nod
 - **Instant reaction** — a filesystem watcher wakes the engine within about a second, so changes are typically synced within seconds. The status bar shows the file being scanned, downloaded or uploaded, plus overall progress.
 - **Resilience** — an expired sign-in is renewed without restarting sync; server rate limits are respected with automatic waits; transient network errors are retried; while a target folder is missing, the engine idles and reports "paused".
 
-## Quick start
+## Similar projects
 
-```bash
-# 1. Build and start the dev environment
-docker compose build
-docker compose up
+Other ways to use OneDrive on Linux, for comparison:
 
-# 2. Sign in with your Microsoft account in the app window
-```
+- [abraunegg/onedrive](https://github.com/abraunegg/onedrive) — the most popular open-source OneDrive client for Linux: a real-time, bidirectional CLI sync daemon written in D, with feature parity close to the official client. No GUI — configuration is done through files and systemd integration.
+- [jstaf/onedriver](https://github.com/jstaf/onedriver) — a FUSE filesystem that mounts OneDrive as a regular directory: files are downloaded on access and cached locally, so any tool works with them, but changes are propagated lazily and offline work is limited.
+- [rclone](https://github.com/rclone/rclone) — the universal command-line cloud tool; supports OneDrive for copy/sync/mount. Extremely versatile, but scripting-oriented rather than a continuous desktop sync experience.
+- [InSync](https://www.insynchq.com/) — a proprietary, paid GUI client supporting OneDrive (plus Google Drive and Dropbox), with selective sync and multi-account support.
+- [GNOME Online Accounts](https://gitlab.gnome.org/GNOME/gnome-online-accounts) — since GNOME 46, signing in with a Microsoft 365 account integrates OneDrive into Nautilus via GVfs: a native, zero-install option on GNOME, limited to browsing and simple file access rather than a managed two-way sync.
 
-The `application` container runs everything: `cargo tauri dev` executes `beforeDevCommand` (Vite on port 1420, matching the tauri config) and then opens a window on the host.
+This project sits between those: a real two-way sync engine with a desktop GUI, without daemon configuration files or third-party service dependencies.
+
+## Download
+
+Ready-to-use builds are published on the [**Releases**](https://github.com/DegnerAlex/OneDrive/releases) page — grab the latest AppImage there, make it executable (`chmod +x`) and run it. No Docker or toolchain needed for the released builds; the *Development* section describes the development environment.
 
 ## How sync works
 
@@ -180,14 +184,19 @@ stateDiagram-v2
 - **Full re-sync** — the profile-row button clears every table and rebuilds from a two-sided walk.
 - **Server-side data safety net** — deleted items remain in the OneDrive recycle bin for ~30 days.
 
-## Implementation notes
+## Development
 
-- **`network_mode: host`** — Tauri and its Vite dev server talk to the host directly; HMR works without port forwarding.
-- **APPIMAGE_EXTRACT_AND_RUN=1** — `linuxdeploy` (the AppImage bundler) is itself an AppImage and cannot mount squashfs without FUSE.
-- **Host D-Bus with privilege drop** — URLs and the app open through the host's `xdg-desktop-portal`; helper calls (`gdbus`) run via `setpriv` with the bus owner's uid, since the container may run as root and the host session bus rejects other uids.
-- **`cargo-registry` volume** — persistent cargo registry: `gen/android` references crates by absolute paths, which must survive across `docker compose run` sessions.
-- **UID/GID** — passed via build args (`${UID:-1000}`) so files created in the container belong to your user on the host.
-- **Shared with me** — built from three Graph sources (`/me/drive/root` shortcuts, `/me/drive/sharedWithMe`, `/me/insights/shared`); folders without a drive reference are navigated via parsed personal-site URLs (`/users/{upn}/drive`).
+The development environment runs entirely in Docker — no host Rust/Node toolchain needed:
+
+```bash
+# 1. Build and start the dev environment
+docker compose build
+docker compose up
+
+# 2. Sign in with your Microsoft account in the app window
+```
+
+The `application` container runs everything: `cargo tauri dev` executes `beforeDevCommand` (Vite on port 1420, matching the tauri config) and then opens a window on the host.
 
 ## Libraries
 
@@ -195,15 +204,12 @@ stateDiagram-v2
 
 **Runtime dependencies**
 
-- `preact` + `@preact/compat` — UI framework with a React-compatible layer
+- `preact` + `@preact/compat` — UI framework with a React-compatible layer (compat aliases `react` imports for `react-bulma-components`)
 - `bulma` + `react-bulma-components` — styling and UI components
 - `react-icons` — icon set
-- `prop-types` — component prop validation
-- `@azure/msal-browser` — Microsoft Authentication Library (OAuth 2.0 / PKCE for the OneDrive API)
 - `@tauri-apps/api` — Tauri JavaScript API
 - `@tauri-apps/plugin-dialog` — native dialogs
 - `@tauri-apps/plugin-log` — logging
-- `@tauri-apps/plugin-opener` — opening URLs / files
 - `@tauri-apps/plugin-store` — persistent key-value store (sync folder settings)
 
 **Dev dependencies**
@@ -216,15 +222,18 @@ stateDiagram-v2
 
 - `tauri` 2 — application framework
 - `tauri-plugin-opener`, `tauri-plugin-dialog`, `tauri-plugin-log`, `tauri-plugin-store` — Tauri plugins (Rust side)
+- `tauri-plugin-single-instance` — one app instance at a time; a second launch focuses the existing window
 - `tauri-build` — Tauri build integration (build dependency)
 - `tokio` — async runtime for the background sync engine
-- `reqwest` — HTTP client for the Microsoft Graph / OneDrive REST API (JSON + rustls-tls)
+- `reqwest` — HTTP client for the Microsoft Graph / OneDrive REST API and OAuth 2.0 / PKCE sign-in (JSON + rustls-tls)
+- `sha2` — PKCE challenge hashing for the OAuth flow
 - `rusqlite` — SQLite sync manifest (bundled, WAL)
 - `notify` — recursive filesystem watcher
 - `serde` / `serde_json` — serialization
 - `chrono` — date/time handling
 - `quickxorhash` — QuickXorHash (OneDrive for Business content identity)
 - `log` — logging facade
+- *test only:* `wiremock` — mock Microsoft Graph server for the engine test suite
 
 ## License
 
