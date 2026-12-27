@@ -59,7 +59,7 @@ docker compose up
 # 2. Sign in with your Microsoft account in the app window
 ```
 
-`application` depends on `frontend` — the Vite dev server comes up first, then Tauri opens a window on the host.
+The `application` container runs everything: `cargo tauri dev` executes `beforeDevCommand` (Vite on port 1420, matching the tauri config) and then opens a window on the host.
 
 ## How sync works
 
@@ -182,7 +182,7 @@ stateDiagram-v2
 
 ## Implementation notes
 
-- **`network_mode: host`** — frontend and Tauri talk to the host directly; HMR and the dev server work without port forwarding.
+- **`network_mode: host`** — Tauri and its Vite dev server talk to the host directly; HMR works without port forwarding.
 - **APPIMAGE_EXTRACT_AND_RUN=1** — `linuxdeploy` (the AppImage bundler) is itself an AppImage and cannot mount squashfs without FUSE.
 - **Host D-Bus with privilege drop** — URLs and the app open through the host's `xdg-desktop-portal`; helper calls (`gdbus`) run via `setpriv` with the bus owner's uid, since the container may run as root and the host session bus rejects other uids.
 - **`cargo-registry` volume** — persistent cargo registry: `gen/android` references crates by absolute paths, which must survive across `docker compose run` sessions.
@@ -208,7 +208,7 @@ stateDiagram-v2
 
 **Dev dependencies**
 
-- `vite` + `@preact/preset-vite` — build tooling, dev server / HMR on port `1422`
+- `vite` + `@preact/preset-vite` — build tooling, dev server / HMR on port `1420`
 - `typescript` — type checking (`tsc && vite build`)
 - `@tauri-apps/cli` — Tauri CLI on the JS side
 
