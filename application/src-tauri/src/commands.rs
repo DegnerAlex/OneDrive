@@ -18,6 +18,7 @@ use crate::engine::{SyncDirsConfig, SyncEngine, SyncSettings};
 use crate::graph::{DriveRef, http_client};
 use crate::shared_list::CachedSharedList;
 use serde_json::Value;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::Ordering;
 use log::info;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -260,87 +261,91 @@ fn file_uri(path: &str) -> String {
     out
 }
 
-/// One-time migration: settings saved while the app ran in the
-/// container hold `/srv/…` sync-folder paths (the old bind-mount
-/// layout). Rewrite them to the real host paths via mountinfo so the
-/// stored settings work identically in a container and natively.
-pub(crate) fn migrate_container_paths<R: Runtime>(app: &AppHandle<R>) {
+/// One-time migration: settings and manifest rows saved while the app
+/// ran in the container hold non-existent paths (`/srv/…`, old
+/// mountinfo artifacts like `//sensey/…`). For every path that does not
+/// exist on disk but `<HOME>/<basename>` does, rewrite it to the home
+/// path — IDENTICAL in the container and in a native prod run, and
+/// always ABSOLUTE. Stale pool tasks (old payloads) are dropped; the
+/// next pass re-decides everything with the fresh rows.
+pub(crate) fn migrate_container_paths(app: &tauri::AppHandle) {
+    use crate::manifest::{manifest_rows_for_view, manifest_upsert_file, open_manifest_db};
+    use crate::task::{pool_all, pool_remove};
     use tauri_plugin_store::StoreExt;
-    let Ok(store) = app.store("onedrive.json") else {
+    let Ok(home) = std::env::var("HOME") else {
         return;
     };
-    let Some(Value::Object(dirs)) = store.get("syncDirs") else {
-        return;
-    };
-    let mut migrated = serde_json::Map::new();
-    let mut changed = false;
-    for (key, value) in dirs {
-        if let Some(p) = value.as_str() {
-            let host = resolve_host_path(p);
-            changed |= host != p;
-            migrated.insert(key.clone(), Value::String(host));
-        } else {
-            migrated.insert(key, value);
-        }
+    if !home.starts_with('/') {
+        return; // absolute paths only
     }
-    if changed {
-        let _ = store.set("syncDirs", Value::Object(migrated));
-        let _ = store.save();
-        info!("settings: migrated legacy container paths to host paths");
-    }
-}
+    let home = home.trim_end_matches('/').to_string();
 
-/// Translate a CONTAINER sync path to the HOST path for portal calls.
-/// The sync folders are bind-mounted (`~/OneDrivePersonal:/srv/…`), so
-/// the host's portal cannot resolve `/srv/…`. `/proc/self/mountinfo`
-/// records every bind mount's root — the bind source path on the HOST
-/// filesystem — so the prefix is derived dynamically, with no
-/// environment configuration. When the path is not a
-/// bind mount (app runs natively) the path is used as-is.
-fn resolve_host_path(path: &str) -> String {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    // Longest mount point that is a prefix of the path wins.
-    let mut best: Option<(usize, String)> = None;
-    for line in info.lines() {
-        // "932 925 253:0 ROOT TARGET rw,... - fstype source ..."
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let root = unescape_mount_path(fields[3]);
-        let target = unescape_mount_path(fields[4]);
-        if target == path {
-            return root;
-        }
-        if path.starts_with(&format!("{target}/")) {
-            if best.as_ref().map_or(true, |(len, _)| target.len() > *len) {
-                best = Some((target.len(), root));
+    // --- settings: syncDirs ---
+    if let Ok(store) = app.store("onedrive.json") {
+        if let Some(Value::Object(dirs)) = store.get("syncDirs") {
+            let mut migrated = serde_json::Map::new();
+            let mut changed = false;
+            for (key, value) in dirs {
+                if let Some(p) = value.as_str() {
+                    let basename = p.rsplit('/').next().unwrap_or_default().to_string();
+                    let home_variant = format!("{home}/{basename}");
+                    let replacement = if std::fs::metadata(p).is_ok() {
+                        None
+                    } else if !basename.is_empty()
+                        && std::fs::metadata(&home_variant).is_ok()
+                    {
+                        changed = true;
+                        Some(home_variant)
+                    } else {
+                        None
+                    };
+                    migrated.insert(
+                        key.clone(),
+                        Value::String(replacement.unwrap_or_else(|| p.to_string())),
+                    );
+                } else {
+                    migrated.insert(key, value);
+                }
+            }
+            if changed {
+                let _ = store.set("syncDirs", Value::Object(migrated));
+                let _ = store.save();
+                info!("settings: migrated legacy container paths to home paths");
             }
         }
     }
-    match best {
-        Some((len, root)) => format!("{root}{}", &path[len..]),
-        None => path.to_string(),
-    }
-}
 
-fn unescape_mount_path(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let octal = &source[i + 1..i + 4];
-            if let Ok(v) = u8::from_str_radix(octal, 8) {
-                out.push(v as char);
-                i += 4;
+    // --- manifest rows: local_path prefixes ---
+    let conn = match open_manifest_db(app) {
+        Ok(c) => Arc::new(StdMutex::new(c)),
+        Err(_) => return,
+    };
+    let mut manifest_changed = false;
+    for view in ["my-files", "shared-with-me"] {
+        for mut row in manifest_rows_for_view(&conn, view) {
+            if !row.local_path.starts_with("/srv/") {
                 continue;
             }
+            let new_path = format!("{home}{}", &row.local_path[4..]);
+            if !std::path::Path::new(&new_path).is_absolute()
+                || !std::fs::metadata(&new_path).is_ok()
+            {
+                continue;
+            }
+            row.local_path = new_path;
+            manifest_upsert_file(&conn, &row);
+            manifest_changed = true;
         }
-        out.push(bytes[i] as char);
-        i += 1;
     }
-    out
+    if !manifest_changed {
+        return;
+    }
+    info!("manifest: migrated legacy container paths to home paths");
+    // Stale tasks reference the old paths in their payloads — drop them;
+    // the next pass re-decides every file from the fresh rows.
+    for task in pool_all(&conn) {
+        pool_remove(&conn, &task.file_key);
+    }
 }
 
 /// Open a URI through the HOST session: xdg-desktop-portal first (the
@@ -505,11 +510,14 @@ pub async fn open_local_file(path: String) -> Result<(), String> {
     if !std::path::Path::new(&path).exists() {
         return Err(format!("local file not found: {path}"));
     }
-    let host_path = resolve_host_path(&path);
-    if host_path == path {
-        return open_via_local_tools(&path);
-    }
-    open_via_host(&file_uri(&host_path), Some(&path))
+    // The container and a native run use IDENTICAL paths for the sync
+    // folders — no translation needed. The host portal (OpenURI) is the
+    // reliable route from the container; the local tools are the native
+    // route. Both receive the same path.
+    open_via_host(&file_uri(&path), Some(&path)).or_else(|e| {
+        log::warn!("[onedrive] host open failed ({e}) — falling back to local tools");
+        open_via_local_tools(&path)
+    })
 }
 
 /// Resolve the LOCAL path of a synced file by its drive item id — the
