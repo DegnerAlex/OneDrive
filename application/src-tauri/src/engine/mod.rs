@@ -258,12 +258,9 @@ impl<R: tauri::Runtime> SyncContext<'_, R> {
         !self.running()
     }
 
-    /// Uniform error reporting: "401" raises "sync-need-token" so the
-    /// frontend can refresh the token without restarting the engine.
+    /// Uniform error reporting (the UI banner). A 401 triggers the
+    /// backend auth refresh via the engine loop's invalidate handling.
     fn report(&self, scope: &str, error: &str) {
-        if error.contains("401") {
-            let _ = self.app.emit("sync-need-token", ());
-        }
         let _ = self.app.emit("sync-error", format!("{scope}: {error}"));
     }
 
@@ -544,11 +541,12 @@ pub async fn run_engine(
         Arc<StdMutex<HashMap<String, i64>>>,
         Arc<AsyncMutex<Option<crate::shared_list::CachedSharedList>>>,
         Arc<StdMutex<HashMap<String, String>>>,
+        crate::auth::AuthState,
     ),
     app: AppHandle,
     running: Arc<AtomicBool>,
 ) {
-    let (excluded, dirs, epoch, tombstones, shared_cache_arc, renames) = engine_state;
+    let (excluded, dirs, epoch, tombstones, shared_cache_arc, renames, auth) = engine_state;
     let shared_cache = SharedListCache(shared_cache_arc);
     let conn = match open_manifest_db(&app) {
         Ok(c) => Arc::new(StdMutex::new(c)),
@@ -661,9 +659,10 @@ pub async fn run_engine(
                 return;
             }
             Err(e) if e.contains("401") => {
-                // Token expired — ask the frontend for a fresh one and
-                // retry the pass as soon as it arrives (within ~12s).
-                let _ = app.emit("sync-need-token", ());
+                // Token expired — invalidate the backend auth state (the
+                // refresh loop renews proactively/now) and retry the
+                // pass as soon as the new token lands (within ~12s).
+                auth.invalidate();
                 let stale = token.clone();
                 let mut refreshed = false;
                 for _ in 0..12 {

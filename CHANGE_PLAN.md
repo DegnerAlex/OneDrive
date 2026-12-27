@@ -75,9 +75,14 @@ Status: PROPOSED — prerequisite for the tray plan's R2 upgrade
 
 ### 2.5 Azure app registration (one-time prerequisite)
 
-- Add a redirect URI of the **"Mobile and desktop applications"**
-  platform — `http://localhost` (Entra accepts any loopback port for
-  this platform type). The existing `client_id` and scopes stay.
+- The redirect URI from `VITE_AZURE_REDIRECT_URI` must live in the
+  **"Mobile and desktop applications"** platform section (public
+  client/native). If it is registered under **Single-page
+  application**, the token exchange from the backend fails with
+  AADSTS9002327 ("SPA tokens may only be redeemed via cross-origin
+  requests") — move the URI to the native platform (encountered in
+  practice; also surfaced by the improved token-endpoint diagnostics).
+- The `client_id` and scopes stay as they are.
 
 ## 3. Files touched
 

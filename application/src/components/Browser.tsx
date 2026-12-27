@@ -15,14 +15,12 @@
  */
 
 import { Component, type JSX } from "preact";
-import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { debug, warn } from "@tauri-apps/plugin-log";
 import {
   save as saveFileDialog,
 } from "@tauri-apps/plugin-dialog";
-import { acquireGraphToken } from "../auth/msal";
 import {
   enterCrumb,
   isFolder,
@@ -32,6 +30,7 @@ import {
   listView,
   searchDrive,
   ROOT_CRUMB,
+  type AuthUser,
   type Crumb,
   type DriveItem,
   type SourceCounts,
@@ -87,7 +86,7 @@ interface BrowserState {
 
 export default class OneDriveBrowser extends Component<
   {
-    user: AccountInfo;
+    user: AuthUser;
     syncRunning: boolean;
     syncDirs: Record<string, string>;
     onViewChange?: (view: SourceView) => void;
@@ -102,7 +101,7 @@ export default class OneDriveBrowser extends Component<
    * first. */
   shouldComponentUpdate(
     nextProps: Readonly<{
-      user: AccountInfo;
+      user: AuthUser;
       syncRunning: boolean;
       syncDirs: Record<string, string>;
     }>,
@@ -244,7 +243,7 @@ export default class OneDriveBrowser extends Component<
       const result =
         crumbs.length === 1
           ? await listView(this.props.user, view, force)
-          : await listChildren(this.props.user, crumbs);
+          : await listChildren(crumbs);
       void debug(
         `[onedrive] load done: "${view}" → ${result.items.length} items`,
       );
@@ -328,7 +327,7 @@ export default class OneDriveBrowser extends Component<
       const result =
         crumbs.length === 1
           ? await listView(this.props.user, view, force)
-          : await listChildren(this.props.user, crumbs);
+          : await listChildren(crumbs);
       // User navigated or switched views while we were fetching — drop it.
       if (this.state.crumbs !== crumbs || this.state.view !== view) {
         return;
@@ -519,7 +518,7 @@ export default class OneDriveBrowser extends Component<
     if (this.state.view === "my-files") {
       this.setState({ searching: true, error: "", sharedWarning: "" });
       try {
-        const results = await searchDrive(this.props.user, query);
+        const results = await searchDrive(query);
         this.setState({
           searchResults: results,
           searchLabel: query,
@@ -657,7 +656,7 @@ export default class OneDriveBrowser extends Component<
       downloading: { ...s.downloading, [key]: true },
     }));
     try {
-      const accessToken = await acquireGraphToken(this.props.user);
+      const accessToken = await invoke<string>("auth_access_token");
       await invoke("download_drive_file", {
         driveRefTag,
         itemId: item.id,

@@ -14,10 +14,9 @@
  * limitations under the License.
  */
 
-import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { debug, warn } from "@tauri-apps/plugin-log";
-import { acquireGraphToken } from "../auth/msal";
+
 
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
@@ -128,8 +127,21 @@ export function itemWebUrl(item: DriveItem): string | undefined {
 }
 
 /** Authenticated Graph request with automatic token acquisition. */
-async function graphRequest<T>(user: AccountInfo, url: string): Promise<T> {
-  const token = await acquireGraphToken(user);
+/** Minimal signed-in identity (the backend auth state provides it). */
+export interface AuthUser {
+  accountId: string;
+  name: string;
+  username: string;
+}
+
+/** A fresh access token for the webview's own Graph calls, served by
+ * the backend auth state (refreshed there, never stored here). */
+async function graphAccessToken(): Promise<string> {
+  return invoke<string>("auth_access_token");
+}
+
+async function graphRequest<T>(url: string): Promise<T> {
+  const token = await graphAccessToken();
   // A stalled connection must not hold the file list on "Loading…"
   // forever — abort after 30 s and surface an error instead.
   const response = await fetch(url, {
@@ -145,13 +157,12 @@ async function graphRequest<T>(user: AccountInfo, url: string): Promise<T> {
 
 /** GET a paginated children collection, following @odata.nextLink. */
 async function listAll(
-  user: AccountInfo,
   firstUrl: string,
 ): Promise<DriveItem[]> {
   const items: DriveItem[] = [];
   let url: string | undefined = firstUrl;
   while (url) {
-    const page: DriveItemsPage = await graphRequest<DriveItemsPage>(user, url);
+    const page: DriveItemsPage = await graphRequest<DriveItemsPage>(url);
     items.push(...page.value);
     url = page["@odata.nextLink"];
   }
@@ -165,9 +176,7 @@ const SELECT = "$select=id,name,size,lastModifiedDateTime,folder,file,webUrl,rem
  * At the drive root, items shared with me (sharedWithMe) that do not
  * physically appear in the root are merged into the result.
  */
-export async function listSharedWithMe(
-  user: AccountInfo,
-): Promise<DriveItem[]> {
+export async function listSharedWithMe(): Promise<DriveItem[]> {
   // v1.0 first; the beta endpoint is the fallback for accounts where
   // sharedWithMe is not GA yet.
   const attempts = [
@@ -179,7 +188,7 @@ export async function listSharedWithMe(
   let lastError: unknown;
   for (const url of attempts) {
     try {
-      const shared = await listAll(user, url);
+      const shared = await listAll(url);
       // DEBUG: inspect what Graph actually returns for shared items
       void debug(
         `[onedrive] sharedWithMe (${url}): ` +
@@ -209,7 +218,6 @@ export async function listSharedWithMe(
  * Returns a user-facing warning when shared items could not be listed.
  */
 export async function listChildren(
-  user: AccountInfo,
   crumbs: Crumb[],
 ): Promise<{
   items: DriveItem[];
@@ -221,10 +229,7 @@ export async function listChildren(
     `[onedrive] listing children of ${JSON.stringify(current)} -> ` +
       crumbChildrenResource(current),
   );
-  let items = await listAll(
-    user,
-    `${crumbChildrenResource(current)}?${SELECT}`,
-  );
+  let items = await listAll(`${crumbChildrenResource(current)}?${SELECT}`);
   if (current.kind === "root") {
     // DEBUG: root listing, to check for mirrored shared entries
     void debug(
@@ -250,7 +255,7 @@ export async function listChildren(
   if (current.kind === "root") {
     // Direct sharing grants (sharedWithMe).
     try {
-      const direct = await listSharedWithMe(user);
+      const direct = await listSharedWithMe();
       counts.direct = direct.length;
       mergeUnique(items, direct);
     } catch (error) {
@@ -262,7 +267,7 @@ export async function listChildren(
     }
     // Files shared in Teams/SharePoint (Office Graph insights).
     try {
-      const insightItems = await listSharedInsights(user);
+      const insightItems = await listSharedInsights();
       counts.insights = insightItems.length;
       void debug(`[onedrive] insights constructed items: ${insightItems.length}`);
       mergeUnique(items, insightItems);
@@ -318,10 +323,10 @@ interface CachedSharedList {
 }
 
 /** Ask the Rust backend to (re)build the shared list in the background. */
-export function preloadSharedList(user: AccountInfo): void {
+export function preloadSharedList(): void {
   void (async () => {
     try {
-      const token = await acquireGraphToken(user);
+      const token = await graphAccessToken();
       await invoke("graph_preload_shared_list", { accessToken: token });
       void debug("[onedrive] rust preload triggered");
     } catch (error) {
@@ -364,11 +369,11 @@ async function sharedListFromRustCache(): Promise<{
  *   insights, merged and deduplicated.
  */
 export async function listView(
-  user: AccountInfo,
+  user: AuthUser,
   view: SourceView,
   force = false,
 ): Promise<ListViewResult> {
-  const cacheKey = `${user.homeAccountId ?? user.username}:${view}`;
+  const cacheKey = `${user.accountId || user.username}:${view}`;
   if (
     !force &&
     viewCache &&
@@ -388,7 +393,7 @@ export async function listView(
 
   if (view === "my-files") {
     items.push(
-      ...(await listAll(user, `${crumbChildrenResource(ROOT_CRUMB)}?${SELECT}`)),
+      ...(await listAll(`${crumbChildrenResource(ROOT_CRUMB)}?${SELECT}`)),
     );
     counts.root = items.length;
   } else if (view === "shared-with-me") {
@@ -400,11 +405,11 @@ export async function listView(
     if (cached) {
       counts.insights = cached.items.length;
       mergeUnique(items, cached.items);
-      if (!cached.fresh) preloadSharedList(user);
+      if (!cached.fresh) preloadSharedList();
     } else {
       // Slow path (also warms the Rust cache for next time).
       try {
-        const direct = await listSharedWithMe(user);
+        const direct = await listSharedWithMe();
         counts.direct = direct.length;
         mergeUnique(items, direct);
       } catch (error) {
@@ -415,7 +420,7 @@ export async function listView(
         );
       }
       try {
-        const insightItems = await listSharedInsights(user);
+        const insightItems = await listSharedInsights();
         counts.insights = insightItems.length;
         void debug(`[onedrive] insights constructed items: ${insightItems.length}`);
         mergeUnique(items, insightItems);
@@ -426,7 +431,7 @@ export async function listView(
             (error instanceof Error ? error.message : String(error)),
         );
       }
-      preloadSharedList(user);
+      preloadSharedList();
     }
   }
 
@@ -448,7 +453,7 @@ export async function listView(
  * Office Graph insights: files shared with the user across Teams and
  * SharePoint (sharedWithMe only covers direct sharing grants).
  */
-async function listSharedInsights(user: AccountInfo): Promise<DriveItem[]> {
+async function listSharedInsights(): Promise<DriveItem[]> {
   interface SharedInsight {
     resourceReference?: {
       id?: string;
@@ -463,7 +468,7 @@ async function listSharedInsights(user: AccountInfo): Promise<DriveItem[]> {
   let url: string | undefined = `${GRAPH_BASE}/me/insights/shared?$top=50`;
   while (url) {
     const page: { value: SharedInsight[]; "@odata.nextLink"?: string } =
-      await graphRequest(user, url);
+      await graphRequest(url);
     insights.push(...page.value);
     url = page["@odata.nextLink"];
   }
@@ -596,12 +601,10 @@ export function itemSize(item: DriveItem): number {
 /** Full-drive search (my files). Returns items across all folders; each
  * result carries parentReference.path for navigation. */
 export async function searchDrive(
-  user: AccountInfo,
   query: string,
 ): Promise<DriveItem[]> {
   const escaped = query.replace(/'/g, "''");
   return listAll(
-    user,
     `${GRAPH_BASE}/me/drive/root/search(q='${encodeURIComponent(escaped)}')?$select=id,name,size,lastModifiedDateTime,folder,file,webUrl,parentReference`,
   );
 }

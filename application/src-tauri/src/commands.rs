@@ -48,14 +48,18 @@ pub async fn graph_shared_list(
     Ok(engine.shared_cache_get_fresh().await)
 }
 
-/// Start (or restart) the background sync engine.
+/// Start (or restart) the background sync engine. The token comes from
+/// the backend auth state (kept fresh by the auth module).
 #[tauri::command]
 pub async fn sync_start(
-    access_token: String,
     settings: SyncSettings,
     engine: State<'_, SyncEngine>,
+    auth: State<'_, crate::auth::AuthState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    // Make sure a fresh access token is in the slot before the engine
+    // reads it (a no-op when the auth loop just refreshed).
+    auth.shared().ensure_fresh(&app).await?;
     engine.running.store(false, Ordering::Relaxed);
     if let Some(handle) = engine
         .handle
@@ -70,7 +74,6 @@ pub async fn sync_start(
         my_files_dir: settings.my_files_dir.clone(),
         shared_with_me_dir: settings.shared_with_me_dir.clone(),
     };
-    *engine.token.lock().unwrap_or_else(|p| p.into_inner()) = access_token.clone();
     engine.epoch.fetch_add(1, Ordering::Relaxed);
     engine.running.store(true, Ordering::Relaxed);
     let handle = tokio::spawn(crate::engine::run_engine(
@@ -82,6 +85,7 @@ pub async fn sync_start(
             engine.tombstones.clone(),
             engine.shared_cache_arc(),
             engine.renames.clone(),
+            crate::auth::AuthState(auth.shared()),
         ),
         app,
         engine.running.clone(),
@@ -108,15 +112,6 @@ pub async fn sync_update_settings(
 
 /// Hot-swap the access token without restarting the engine (called by
 /// the frontend on a timer and on "sync-need-token").
-#[tauri::command]
-pub async fn sync_set_token(
-    access_token: String,
-    engine: State<'_, SyncEngine>,
-) -> Result<(), String> {
-    *engine.token.lock().unwrap_or_else(|p| p.into_inner()) = access_token;
-    Ok(())
-}
-
 /// Full re-sync (req. parity-9 / local-storage-2): drop and rebuild
 /// every sync structure — the task pool, the manifest, the delta links
 /// and the hash history are cleared; the next pass does a full two-sided

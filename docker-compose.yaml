@@ -53,6 +53,11 @@ services:
       # linuxdeploy (AppImage bundler) is itself an AppImage and cannot mount
       # squashfs inside the container without FUSE.
       - APPIMAGE_EXTRACT_AND_RUN=1
+      # Host desktop session: the open/portal helpers resolve URLs and
+      # files against the host session (GNOME gvfs / KDE KIO). The
+      # login flow no longer needs them (it runs in the app's own
+      # webview window), but "Open in browser" uses the same session.
+      - XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-KDE}
     volumes:
       - /etc/timezone:/etc/timezone:ro
       - /etc/localtime:/etc/localtime:ro
@@ -60,6 +65,11 @@ services:
       # full host runtime dir + session bus: lets the opener plugin
       # ("Search" in the selection menu) launch the HOST's default browser
       - ${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}
+      # GVFS (GNOME) / KIO dir from the host session: URL and file
+      # handlers that spawn inside the container resolve against the
+      # host's mounted resources. (The document-portal fuse mount
+      # /run/user/1000/doc cannot be bind-mounted and is skipped.)
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/gvfs:/run/user/1000/gvfs
       - ~/OneDrivePersonal:/srv/OneDrivePersonal:cached
       - ~/OneDriveTeam:/srv/OneDriveTeam:cached
       - ./application:/srv:cached

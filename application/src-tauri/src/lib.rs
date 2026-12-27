@@ -14,6 +14,7 @@
 
 //! BolierplateTauri / OneDrive — Tauri backend entry point.
 
+mod auth;
 mod commands;
 mod components;
 mod delta;
@@ -52,12 +53,33 @@ pub fn run() {
         )
         .manage(SyncEngine::default())
         .manage(SharedListCache::default())
+        .setup(|app| {
+            // The backend owns the token lifecycle (auth.json + refresh
+            // loop); the engine's token slot is refreshed in place.
+            use tauri::Manager;
+            let engine = app.state::<SyncEngine>();
+            let auth_dir = app.path().app_data_dir()?;
+            let auth_state = auth::AuthState::new(
+                engine.token.clone(),
+                auth_dir.join("auth.json"),
+            );
+            app.manage(auth_state.clone());
+            tauri::async_runtime::spawn(auth::run(
+                auth_state.shared(),
+                app.handle().clone(),
+            ));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            auth::auth_configure,
+            auth::auth_login,
+            auth::auth_logout,
+            auth::auth_access_token,
+            auth::auth_status,
             commands::graph_preload_shared_list,
             commands::graph_shared_list,
             commands::sync_start,
             commands::sync_update_settings,
-            commands::sync_set_token,
             commands::sync_stop,
             commands::sync_resync,
             commands::local_files_exist,

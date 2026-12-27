@@ -15,14 +15,14 @@
  */
 
 import { Component } from "preact";
-import type { AccountInfo } from "@azure/msal-browser";
+import type { AuthUser } from "./graph";
 import { FaGlobe, FaMicrosoft, FaPause, FaPlay, FaSyncAlt } from "react-icons/fa";
 import { Button, Form, Icon } from "react-bulma-components";
 import { SyncFolderPicker } from "./SyncFolderPicker";
 import type { SourceView, SyncDirs } from "./graph";
 
 interface ProfileRowProps {
-  user: AccountInfo;
+  user: AuthUser;
   userName: string | null; // displayName from Graph
   avatar: string | null; // data URL of the profile photo
   authBusy: boolean;

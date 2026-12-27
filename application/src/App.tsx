@@ -15,21 +15,12 @@
  */
 
 import { Component } from "preact";
-import type { AccountInfo } from "@azure/msal-browser";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FaMicrosoft } from "react-icons/fa";
 import { debug } from "@tauri-apps/plugin-log";
 import { Button, Form, Icon, Notification, Section } from "react-bulma-components";
-import {
-  acquireGraphToken,
-  initializeMsal,
-  msalConfigured,
-  restoreSessionSilently,
-  signIn,
-  signOut,
-} from "./auth/msal";
-import { preloadSharedList } from "./components/graph";
+import { preloadSharedList, type AuthUser } from "./components/graph";
 import { getSetting, setSetting } from "./components/storage";
 import OneDriveBrowser from "./components/Browser";
 import type { SyncDirs } from "./components/graph";
@@ -62,7 +53,7 @@ interface SyncEngineSettings {
 interface AppProps {}
 
 interface AppState {
-  user: AccountInfo | null;
+  user: AuthUser | null;
   authError: string;
   authBusy: boolean;
   syncRunning: boolean;
@@ -95,7 +86,6 @@ export default class App extends Component<AppProps, AppState> {
   };
 
   // Timer id lives outside state: it never affects rendering.
-  private syncTokenTimer?: number;
   private unlisteners: Promise<() => void>[] = [];
   private noticeId = 0;
   private progressHideTimer?: number;
@@ -105,11 +95,6 @@ export default class App extends Component<AppProps, AppState> {
     this.unlisteners.push(
       listen("sync-error", (event) => {
         this.setState({ syncError: String(event.payload) });
-      }),
-      // The engine's token expires after ~1h — refresh it on demand and
-      // proactively on a timer, without restarting the engine.
-      listen("sync-need-token", () => {
-        void this.refreshSyncToken();
       }),
       // A clean sync pass resets the visible error state.
       listen("sync-cleared", () => {
@@ -166,35 +151,15 @@ export default class App extends Component<AppProps, AppState> {
         this.pushNotice(`${p.file}: ${p.reason}`);
       }),
     );
-    this.syncTokenTimer = window.setInterval(() => {
-      if (this.state.syncRunning && this.state.user) {
-        void this.refreshSyncToken();
-      }
-    }, 45 * 60 * 1000);
     void this.initializeAuth();
   }
 
   componentWillUnmount() {
-    if (this.syncTokenTimer !== undefined) {
-      window.clearInterval(this.syncTokenTimer);
-    }
     if (this.progressHideTimer !== undefined) {
       window.clearTimeout(this.progressHideTimer);
     }
     for (const promise of this.unlisteners.splice(0)) {
       void promise.then((unlisten) => unlisten());
-    }
-  }
-
-  /** Hand a fresh access token to the running sync engine. */
-  private async refreshSyncToken(): Promise<void> {
-    if (!this.state.user || !this.state.syncRunning) return;
-    try {
-      const accessToken = await acquireGraphToken(this.state.user);
-      await invoke("sync_set_token", { accessToken });
-      void debug("[onedrive] sync token refreshed");
-    } catch (error) {
-      void debug(`[onedrive] sync token refresh failed: ${error}`);
     }
   }
 
@@ -258,13 +223,12 @@ export default class App extends Component<AppProps, AppState> {
     };
   }
 
-  /** Start the Rust background sync engine (token + settings). */
+  /** Start the Rust background sync engine — the token is the backend
+   * auth state's concern (kept fresh there, no token argument). */
   private async startSyncEngine(): Promise<void> {
     if (!this.state.user) return;
     try {
-      const accessToken = await acquireGraphToken(this.state.user);
       await invoke("sync_start", {
-        accessToken,
         settings: await this.syncEngineSettings(),
       });
     } catch (error) {
@@ -280,19 +244,59 @@ export default class App extends Component<AppProps, AppState> {
     }
   }
 
+  /** Backend-driven auth: the auth module owns the session (auth.json
+   * + refresh loop) and emits `auth-ready` / `auth-required` on
+   * transitions; the webview only renders the resulting state. */
+  private azureClientId(): boolean {
+    return Boolean(import.meta.env.VITE_AZURE_CLIENT_ID);
+  }
+
   private async initializeAuth(): Promise<void> {
+    this.unlisteners.push(
+      listen<{ account_id: string; name: string; username: string }>(
+        "auth-ready",
+        (event) => {
+          const p = event.payload;
+          const user: AuthUser = {
+            accountId: p.account_id,
+            name: p.name,
+            username: p.username,
+          };
+          const wasSignedIn = this.state.user != null;
+          this.setState({ user, authError: "", authBusy: false });
+          if (!wasSignedIn) this.postSignIn(user);
+        },
+      ),
+      listen("auth-required", () => {
+        this.setState({ user: null, authBusy: false });
+      }),
+    );
     try {
-      const user = await initializeMsal();
-      this.setState({ user, authBusy: false });
-      if (user) {
+      // Register the Azure client id + redirect URI (the same Vite env
+      // sources MSAL used; the redirect URI is the one registered in
+      // the app registration).
+      const clientId = import.meta.env.VITE_AZURE_CLIENT_ID as string | undefined;
+      const redirectUri =
+        (import.meta.env.VITE_AZURE_REDIRECT_URI as string | undefined) ||
+        window.location.origin;
+      await invoke("auth_configure", { clientId: clientId ?? "", redirectUri });
+      const status = await invoke<{
+        signed_in: boolean;
+        account_id: string | null;
+        name: string | null;
+        username: string | null;
+      }>("auth_status");
+      if (status.signed_in && status.account_id) {
+        const user: AuthUser = {
+          accountId: status.account_id,
+          name: status.name ?? "",
+          username: status.username ?? "",
+        };
+        this.setState({ user, authBusy: false });
         this.postSignIn(user);
-        return;
+      } else {
+        this.setState({ user: null, authBusy: false });
       }
-      // No cached account: restore the Entra session silently in the
-      // BACKGROUND — the sign-in button must stay clickable immediately
-      // (blocking the UI on hidden-iframe round-trips left it spinning
-      // with invisible text for a minute on slow networks).
-      void this.restoreSessionInBackground();
     } catch (error) {
       this.setState({
         authError: error instanceof Error ? error.message : String(error),
@@ -302,10 +306,10 @@ export default class App extends Component<AppProps, AppState> {
   }
 
   /** Everything that happens once an account is available. */
-  private postSignIn(user: AccountInfo): void {
+  private postSignIn(_user: AuthUser): void {
     // Warm the Rust-side shared list right after sign-in so the
     // "Shared with me" view opens instantly later.
-    preloadSharedList(user);
+    preloadSharedList();
     // If sync was running before the restart, restart the engine.
     void (async () => {
       const running = await getSetting<boolean>(SYNC_RUNNING_SETTING_KEY);
@@ -317,7 +321,7 @@ export default class App extends Component<AppProps, AppState> {
     })();
     void (async () => {
       try {
-        const token = await acquireGraphToken(user);
+        const token = await invoke<string>("auth_access_token");
         await Promise.allSettled([
           this.loadAvatar(token),
           this.loadProfileName(token),
@@ -327,16 +331,6 @@ export default class App extends Component<AppProps, AppState> {
         void debug(`[onedrive] profile load failed: ${error}`);
       }
     })();
-  }
-
-  /** Background silent-SSO restore: upgrades the sign-in screen to the
-   * signed-in UI when the session comes back. */
-  private async restoreSessionInBackground(): Promise<void> {
-    const restored = await restoreSessionSilently();
-    if (restored && !this.state.user) {
-      this.setState({ user: restored, authError: "" });
-      this.postSignIn(restored);
-    }
   }
 
   /** Restore the per-view sync folder targets from the Tauri store. */
@@ -486,9 +480,11 @@ export default class App extends Component<AppProps, AppState> {
   private handleSignIn = async () => {
     this.setState({ authBusy: true, authError: "" });
     try {
-      // loginRedirect navigates the webview away; on return,
-      // componentDidMount -> initializeMsal picks up the session.
-      await signIn();
+      // The backend opens the system browser, captures the loopback
+      // redirect and exchanges the code; `auth-ready` (emitted on the
+      // state transition) flips this screen to the signed-in UI.
+      await invoke("auth_login");
+      this.setState({ authBusy: false });
     } catch (error) {
       this.setState({
         authError: error instanceof Error ? error.message : String(error),
@@ -505,9 +501,9 @@ export default class App extends Component<AppProps, AppState> {
     window.localStorage.removeItem(App.AVATAR_CACHE_KEY);
     window.localStorage.removeItem(App.USER_NAME_CACHE_KEY);
     window.localStorage.removeItem(App.WEB_URL_CACHE_KEY);
-    this.setState({ avatar: null, userName: null, webUrl: null });
+    this.setState({ avatar: null, userName: null, webUrl: null, user: null });
     try {
-      await signOut(this.state.user);
+      await invoke("auth_logout");
     } catch (error) {
       this.setState({
         authError: error instanceof Error ? error.message : String(error),
@@ -558,7 +554,7 @@ export default class App extends Component<AppProps, AppState> {
             size="large"
             onClick={this.handleSignIn}
             loading={this.state.authBusy}
-            disabled={!msalConfigured}
+            disabled={!this.azureClientId()}
           >
             <Icon>
               <FaMicrosoft />
@@ -566,10 +562,9 @@ export default class App extends Component<AppProps, AppState> {
             <span>Sign in with Microsoft</span>
           </Button>
         </Form.Field>
-        {!msalConfigured && (
+        {!this.azureClientId() && (
           <Notification color="warning">
-            Sign-in is disabled: set VITE_AZURE_CLIENT_ID in .env.local
-            (see src/auth/msal.ts).
+            Sign-in is disabled: set VITE_AZURE_CLIENT_ID in .env.local.
           </Notification>
         )}
       </>
