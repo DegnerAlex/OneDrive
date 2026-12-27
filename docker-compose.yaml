@@ -48,11 +48,6 @@ services:
       # opener plugin ("Search" in the selection menu) talks to the host
       # session bus so URLs open in the host's default browser
       - DBUS_SESSION_BUS_ADDRESS=unix:path=${XDG_RUNTIME_DIR:-/run/user/1000}/bus
-      # Host-side sync folder paths: the container bind-mounts them under
-      # /srv, while the HOST portal resolves file:// URIs against the real
-      # host paths — needed for "open local file with the default app".
-      - ONEDRIVE_HOST_PERSONAL=${HOME:-/home/${USER}}/OneDrivePersonal
-      - ONEDRIVE_HOST_TEAM=${HOME:-/home/${USER}}/OneDriveTeam
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
       # linuxdeploy (AppImage bundler) is itself an AppImage and cannot mount

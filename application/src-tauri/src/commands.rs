@@ -261,21 +261,53 @@ fn file_uri(path: &str) -> String {
 
 /// Translate a CONTAINER sync path to the HOST path for portal calls.
 /// The sync folders are bind-mounted (`~/OneDrivePersonal:/srv/…`), so
-/// the host's portal cannot resolve `/srv/…` — the host-side prefix is
-/// injected via the compose environment. When the env vars are absent
-/// (app runs natively, not in a container) the path is used as-is.
+/// the host's portal cannot resolve `/srv/…` — the HOST prefix is taken
+/// straight from `/proc/mounts`, which records the source of every bind
+/// mount. No environment configuration needed; when the path is not a
+/// bind mount (app runs natively) the path is used as-is.
 fn resolve_host_path(path: &str) -> String {
-    let translate = |container_prefix: &str, env_key: &str| -> Option<String> {
-        let host_prefix = std::env::var(env_key).ok()?;
-        if host_prefix.is_empty() {
-            return None;
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    // Longest mount point that is a prefix of the path wins.
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let source = unescape_mount_path(source);
+        if target == path {
+            return source;
         }
-        path.strip_prefix(container_prefix)
-            .map(|rest| format!("{host_prefix}{}", if rest.is_empty() { "" } else { rest }))
-    };
-    translate("/srv/OneDrivePersonal", "ONEDRIVE_HOST_PERSONAL")
-        .or_else(|| translate("/srv/OneDriveTeam", "ONEDRIVE_HOST_TEAM"))
-        .unwrap_or_else(|| path.to_string())
+        if path.starts_with(&format!("{target}/")) {
+            if best.as_ref().map_or(true, |(len, _)| target.len() > *len) {
+                best = Some((target.len(), source));
+            }
+        }
+    }
+    match best {
+        Some((len, source)) => format!("{source}{}", &path[len..]),
+        None => path.to_string(),
+    }
+}
+
+/// /proc/mounts escapes special characters octally (`\040` = space).
+fn unescape_mount_path(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let octal = &source[i + 1..i + 4];
+            if let Ok(v) = u8::from_str_radix(octal, 8) {
+                out.push(v as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// Open a URI through the HOST session: xdg-desktop-portal first (the
