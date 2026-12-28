@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      '@preact/compat':
-        specifier: ^18.3.2
-        version: 18.3.2(preact@10.29.8)
       '@tauri-apps/api':
         specifier: ^2
         version: 2.13.0
@@ -162,11 +159,6 @@ packages:
 
   '@oxc-project/types@0.164.0':
     resolution: {integrity: sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g==}
-
-  '@preact/compat@18.3.2':
-    resolution: {integrity: sha512-5vSl55K5yLMvocT7PBKxDOHGgYPjMrKQqqr6roSNjIXcJOtSgDDMjpiCAF3s7klRdmGrN75b/Przmjw8gmlg/w==}
-    peerDependencies:
-      preact: '*'
 
   '@preact/preset-vite@2.10.6':
     resolution: {integrity: sha512-ZZ5RIT2ZVXg8UxRA8VZpoT8CdpDG7RFIqOT4bELqNBp85+HKvQBbgmh3gsoW1UOQXx26TLe+ZRNKI7q281Kckw==}
@@ -926,10 +918,6 @@ snapshots:
       '@jridgewell/sourcemap-codec': 1.6.0
 
   '@oxc-project/types@0.164.0': {}
-
-  '@preact/compat@18.3.2(preact@10.29.8)':
-    dependencies:
-      preact: 10.29.8
 
   '@preact/preset-vite@2.10.6(@babel/core@7.29.21)(preact@10.29.8)(vite@8.4.6)':
     dependencies:
