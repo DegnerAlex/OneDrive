@@ -23,7 +23,7 @@ use crate::engine::SyncEngine;
 use log::{info, warn};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIcon;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Listener, Manager, Runtime, Wry};
@@ -62,20 +62,20 @@ pub(crate) fn presentation(
         (true, true) => TrayPresentation {
             icon: TrayIconKind::Running,
             tooltip: format!(
-                "Syncing: {}",
+                "Synchronizing: {}",
                 label.unwrap_or("…")
             ),
-            toggle_label: "Stop sync",
+            toggle_label: "Stop synchronization",
         },
         (true, false) => TrayPresentation {
             icon: TrayIconKind::Running,
-            tooltip: "Sync running".into(),
-            toggle_label: "Stop sync",
+            tooltip: "Synchronization running".into(),
+            toggle_label: "Stop synchronization",
         },
         _ => TrayPresentation {
             icon: TrayIconKind::Paused,
-            tooltip: "Sync stopped".into(),
-            toggle_label: "Start sync",
+            tooltip: "Synchronization stopped".into(),
+            toggle_label: "Start synchronization",
         },
     }
 }
@@ -130,18 +130,21 @@ pub(crate) fn setup(app: &AppHandle<Wry>) -> Result<(), Box<dyn std::error::Erro
     let running = engine.running.clone();
     let auth = app.state::<crate::auth::AuthState>().shared();
 
-    let open_item = MenuItem::with_id(app, "open", "Open OneDrive", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "open", "Open window", true, None::<&str>)?;
     let toggle_item =
-        MenuItem::with_id(app, "toggle", "Start sync", true, None::<&str>)?;
+        MenuItem::with_id(app, "toggle", "Start synchronization", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    // Separator before Quit: destructive/action cluster apart from the
+    // status and toggle entries.
+    let quit_separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
-        &[&open_item, &toggle_item, &quit_item],
+        &[&open_item, &toggle_item, &quit_separator, &quit_item],
     )?;
 
     let tray = tauri::tray::TrayIconBuilder::with_id("tray")
         .icon(tauri::image::Image::from_bytes(TRAY_ICON_RUNNING)?)
-        .tooltip("Sync stopped")
+        .tooltip("Synchronization stopped")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| {
@@ -294,23 +297,23 @@ mod tests {
         // Running, idle.
         let p = presentation(true, false, None);
         assert_eq!(p.icon, TrayIconKind::Running);
-        assert_eq!(p.tooltip, "Sync running");
-        assert_eq!(p.toggle_label, "Stop sync");
+        assert_eq!(p.tooltip, "Synchronization running");
+        assert_eq!(p.toggle_label, "Stop synchronization");
         // Running, pass in progress — with and without a file label.
         let p = presentation(true, true, Some("doc.txt"));
         assert_eq!(p.icon, TrayIconKind::Running);
-        assert_eq!(p.tooltip, "Syncing: doc.txt");
-        assert_eq!(p.toggle_label, "Stop sync");
+        assert_eq!(p.tooltip, "Synchronizing: doc.txt");
+        assert_eq!(p.toggle_label, "Stop synchronization");
         let p = presentation(true, true, None);
-        assert_eq!(p.tooltip, "Syncing: …");
+        assert_eq!(p.tooltip, "Synchronizing: …");
         // Stopped wins over busy (the engine is not running).
         let p = presentation(false, true, Some("doc.txt"));
         assert_eq!(p.icon, TrayIconKind::Paused);
-        assert_eq!(p.tooltip, "Sync stopped");
-        assert_eq!(p.toggle_label, "Start sync");
+        assert_eq!(p.tooltip, "Synchronization stopped");
+        assert_eq!(p.toggle_label, "Start synchronization");
         // Plain stopped.
         let p = presentation(false, false, None);
         assert_eq!(p.icon, TrayIconKind::Paused);
-        assert_eq!(p.toggle_label, "Start sync");
+        assert_eq!(p.toggle_label, "Start synchronization");
     }
 }
