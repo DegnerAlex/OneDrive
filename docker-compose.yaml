@@ -47,27 +47,11 @@ services:
       # ("Search" in the selection menu) launch the HOST's default browser
       - ${XDG_RUNTIME_DIR:-/run/user/1000}:${XDG_RUNTIME_DIR:-/run/user/1000}
       - ./application:/srv:cached
-      # Everything the app persists is mounted at IDENTICAL paths, so
-      # settings, app data and sync folders are shared with a native
-      # prod run — no container-specific paths anywhere.
-      # Host-side paths use ~ (no shell-env dependency); container-side
-      # paths mirror the native layout (HOME=/home/<user> set below) so
-      # app data, settings and sync folders are IDENTICAL to a native
-      # prod run.
-      - ~/.local/share:/home/${USER}/.local/share
-      - ~/.cache:/home/${USER}/.cache
-      - ~/OneDrivePersonal:/home/${USER}/OneDrivePersonal
-      - ~/OneDriveTeam:/home/${USER}/OneDriveTeam
       # Persistent cargo registry: gen/android references crates by absolute
       # registry paths, which must survive across `docker compose run` sessions.
       - cargo-registry:/opt/cargo/registry
-    # AMD GPU (Cezanne) on the host: Vulkan via RADV + OpenCL via Mesa.
-    # For ROCm/OpenCL compute, add docker-compose.amd.yaml on top of this file.
     devices:
       - /dev/fuse:/dev/fuse
-      - /dev/dri:/dev/dri
-    group_add:
-      - video
 
     working_dir: /srv
     command: cargo tauri dev
