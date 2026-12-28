@@ -41,6 +41,7 @@ import {
   FaSortUp,
 } from "react-icons/fa";
 import { Button, Icon, Table, Tag } from "react-bulma-components";
+import "./FileTable.scss";
 
 export type SortKey = "name" | "size" | "modified";
 export type SortDir = "asc" | "desc";
@@ -125,11 +126,7 @@ export function FileTable(props: FileTableProps & {
   } = props;
 
   const th = (key: SortKey, label: string, className?: string) => (
-    <th
-      className={className}
-      style={{ cursor: "pointer", userSelect: "none" }}
-      onClick={() => props.onSort(key)}
-    >
+    <th className={className} onClick={() => props.onSort(key)}>
       {label}{" "}
       {props.sortBy === key &&
         (props.sortDir === "asc" ? <FaSortUp /> : <FaSortDown />)}
@@ -141,11 +138,11 @@ export function FileTable(props: FileTableProps & {
   // is split into two tables sharing a fixed column layout.
   const colgroup = (
     <colgroup>
-      <col style={{ width: "48px" }} />
-      <col style={{ width: "48px" }} />
+      <col className="breeze-col-check" />
+      <col className="breeze-col-local" />
       <col />
-      <col style={{ width: "110px" }} />
-      <col style={{ width: "170px" }} />
+      <col className="breeze-col-size" />
+      <col className="breeze-col-modified" />
     </colgroup>
   );
   const tableClass = "table breeze-filetable is-fullwidth";
@@ -191,10 +188,10 @@ export function FileTable(props: FileTableProps & {
           return (
             <tr
               key={key}
+              className={unchecked ? "is-unchecked" : undefined}
               onClick={() => onRowClick(item)}
               onMouseEnter={(e) => onRowHover(e, item.name ?? "")}
               onMouseLeave={() => onRowHoverLeave()}
-              style={{ cursor: "pointer", opacity: unchecked ? 0.45 : 1 }}
             >
               <td onClick={(e) => e.stopPropagation()}>
                 <label
@@ -232,7 +229,7 @@ export function FileTable(props: FileTableProps & {
                 )}
               </td>
               <td className="breeze-name-cell">
-                <Icon style={{ marginRight: "0.5rem" }}>
+                <Icon>
                   {isFolder(item) ? <FaFolderOpen /> : <FaFile />}
                 </Icon>
                 <span className="breeze-name-text" title={item.name}>
@@ -242,7 +239,6 @@ export function FileTable(props: FileTableProps & {
                   <Tag
                     color="info"
                     size="small"
-                    style={{ marginLeft: "0.5rem", flexShrink: 0 }}
                   >
                     Shared
                   </Tag>
@@ -251,18 +247,13 @@ export function FileTable(props: FileTableProps & {
                   <Button
                     size="small"
                     type="button"
+                    className="breeze-name-download"
                     loading={Boolean(downloading[key])}
                     title="Save a copy to disk"
                     aria-label="Save a copy to disk"
                     onClick={(e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
                       e.stopPropagation();
                       onDownload(item);
-                    }}
-                    style={{
-                      marginLeft: "auto",
-                      border: "none",
-                      background: "transparent",
-                      flexShrink: 0,
                     }}
                   >
                     <Icon color="info">

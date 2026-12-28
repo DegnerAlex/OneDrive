@@ -1,0 +1,411 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the OneDriveBrowser component: the fixed-height layout,
+ * the Breeze toolbar with breadcrumbs, the sidebar (Places panel), the
+ * search row, the framed file list and the row tooltip.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Layout                                                              */
+/* ------------------------------------------------------------------ */
+
+/* Fixed-height layout: the breadcrumbs toolbar spans the full width on
+   top; the sidebar starts BELOW it, next to the file list. Only the
+   file list area scrolls. */
+.browser-root {
+  padding: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Align the breadcrumbs panel with the LEFT edge of the file list
+   block: places sidebar (43px) + the row's gap (0.75rem). */
+.browser-toolbar-wrap {
+  margin-left: calc(43px + 0.75rem);
+  flex-shrink: 0;
+  flex-grow: 0;
+}
+
+.browser-main {
+  display: flex;
+  gap: 0.75rem;
+  align-items: stretch;
+  flex: 1;
+  min-height: 0;
+}
+
+.browser-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Breeze toolbar: breadcrumbs + actions on a subtle header band       */
+/* ------------------------------------------------------------------ */
+
+.breeze-toolbar {
+  background: linear-gradient(to bottom, #f3f4f5, #eceef0);
+  border: none;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-bottom: 0.5rem;
+  /* No vertical padding: the 36px row starts flush at the panel top.
+     No horizontal padding either: the toolbar's marginLeft aligns the
+     Refresh button's LEFT edge with the file list block's left edge,
+     and the right edge lines up with the Search button / file table. */
+  padding: 0;
+}
+
+/* Refresh button: borderless, flush with the file-list edge; a subtle
+   Breeze hover (rounded background + accent icon). */
+.breeze-toolbar .breeze-refresh {
+  border: none;
+  background: transparent;
+  /* Fixed square (36×36, matching the toolbar row height): Bulma's
+     inline-flex button would otherwise be width-squeezed by the
+     toolbar's flex row. Higher specificity than `.breeze-toolbar
+     .button`, min/max lock the box against Bulma padding rules. */
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  max-width: 36px;
+  box-sizing: border-box;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.breeze-refresh:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+.breeze-refresh .icon {
+  color: var(--breeze-text-dim);
+  transition: color 120ms ease;
+}
+
+.breeze-refresh:hover .icon {
+  color: var(--breeze-accent);
+}
+
+.breeze-refresh:focus:not(:active) {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
+}
+
+/* Everything in the toolbar sits on one baseline-aligned line */
+.breeze-toolbar > * {
+  flex-shrink: 0;
+}
+
+.breeze-toolbar .breeze-breadcrumb {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Toolbar row: fixed pixel height shared by buttons and breadcrumb text */
+.breeze-toolbar .button {
+  height: 36px;
+  font-size: 13px;
+}
+
+.breeze-breadcrumb a,
+.breeze-breadcrumb li + li::before {
+  height: 36px;
+  line-height: 36px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sidebar (Places panel): vertical icon+name buttons, selection =      */
+/* Breeze blue                                                         */
+/* ------------------------------------------------------------------ */
+
+.breeze-sidebar {
+  /* Flex column: the buttons stack cleanly — no inline-flow overlap. */
+  display: flex;
+  flex-direction: column;
+  width: 43px;
+  flex-shrink: 0;
+}
+
+.breeze-sidebar .button {
+  /* Content flow, bottom-anchored: the label sits DIRECTLY above the
+     icon with a fixed gap, both centered on the same axis. The button
+     height comes from the JSX (label-length dependent), so nothing can
+     stretch or overlap. The active switch is INSTANT: Bulma's 294ms
+     background fade makes the highlight lag behind the spinner. */
+  transition: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  width: 43px;
+  padding: 12px 0 14px;
+  margin-bottom: 0.5rem;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 3px;
+}
+
+.breeze-sidebar-label {
+  /* Vertical spine text; rotate(180deg) flips the run so the name reads
+     BOTTOM-TO-TOP inside its own (auto-sized) box. */
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  transform: rotate(180deg);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.breeze-sidebar-icon {
+  /* Higher specificity than Bulma's ".button .icon" rules: zero the
+     icon margins Bulma adds for horizontal buttons (they push the icon
+     off the shared center axis) and pin its box to the glyph size. */
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  margin-inline-start: 0 !important;
+  margin-inline-end: 0 !important;
+  width: 1.75rem !important;
+  height: 1.75rem !important;
+  font-size: 1.75rem;
+}
+
+.breeze-sidebar .button:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+.breeze-sidebar .button.is-primary {
+  background: var(--breeze-accent);
+  color: #fff;
+}
+
+.breeze-sidebar .button.is-primary:hover {
+  background: var(--breeze-accent-hover);
+}
+
+/* ------------------------------------------------------------------ */
+/* Breadcrumbs — Dolphin-style location bar: chevrons, hover pill       */
+/* ------------------------------------------------------------------ */
+
+.breeze-breadcrumb {
+  display: flex;
+  align-items: center;
+  background: transparent;
+  font-size: 13px;
+  padding: 0;
+}
+
+.breeze-breadcrumb ul {
+  display: flex;
+  align-items: center;
+  border: none;
+  padding: 0;
+  margin: 0;
+  flex-wrap: nowrap;
+}
+
+.breeze-breadcrumb li {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  white-space: nowrap;
+}
+
+.breeze-breadcrumb li + li::before {
+  content: "›";
+  display: flex;
+  align-items: center;
+  height: 100%;
+  color: var(--breeze-text-dim);
+  padding: 0 0.35rem;
+}
+
+.breeze-breadcrumb a {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  background: transparent;
+  color: var(--breeze-text);
+  padding: 0 0.45rem;
+  border-radius: 3px;
+  text-decoration: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.breeze-breadcrumb a:hover {
+  background: var(--breeze-accent-soft);
+  color: var(--breeze-accent-text);
+}
+
+.breeze-breadcrumb li.is-active a {
+  color: var(--breeze-text);
+  font-weight: 600;
+}
+
+.breeze-breadcrumb li.is-active a:hover {
+  background: transparent;
+  color: var(--breeze-text);
+}
+
+/* Root crumb icon: a fixed gap between the cloud glyph and the label */
+.breeze-breadcrumb a .icon {
+  margin-right: 0.35rem;
+}
+
+/* Hard guarantee: vertical centering through the whole breadcrumb panel
+   (overrides any Bulma flex-start / baseline leftovers). */
+.breeze-toolbar .breeze-breadcrumb,
+.breeze-breadcrumb,
+.breeze-breadcrumb ul {
+  height: 36px;
+  /* Bulma's :not(:last-child) block-spacing rule adds a large
+     margin-bottom that offsets the breadcrumb inside the toolbar. */
+  margin-bottom: 0 !important;
+}
+
+.breeze-toolbar,
+.breeze-breadcrumb,
+.breeze-breadcrumb ul,
+.breeze-breadcrumb li,
+.breeze-breadcrumb a {
+  align-items: center !important;
+}
+
+.breeze-toolbar .breeze-breadcrumb,
+.breeze-toolbar .button {
+  align-self: center !important;
+  vertical-align: middle;
+}
+
+.breeze-breadcrumb .icon,
+.breeze-breadcrumb svg {
+  vertical-align: middle;
+}
+
+/* ------------------------------------------------------------------ */
+/* Search row                                                          */
+/* ------------------------------------------------------------------ */
+
+.browser-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 0.5rem;
+  flex-shrink: 0;
+}
+
+.browser-search-field {
+  flex: 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* File list frame                                                     */
+/* ------------------------------------------------------------------ */
+
+.breeze-filelist {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* The border lives on the fixed FRAME, not on the scrolling content:
+     it never scrolls away. */
+  background: var(--breeze-bg-alt, #fcfcfc);
+  border: 1px solid var(--breeze-border, #bdc3c7);
+  border-radius: 3px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.breeze-filelist .table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.breeze-filelist .table thead th {
+  border: none;
+  background: #f3f4f5;
+  color: var(--breeze-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  vertical-align: middle;
+  height: 36px;
+  padding: 0 0.75rem;
+}
+
+/* Header: a separate table OUTSIDE the scroll container — the
+   scrollbar physically cannot reach it. The wrapper's background
+   matches the header cells so the 10px scrollbar-gutter strip does not
+   show a white gap. */
+.breeze-filelist-header {
+  flex-shrink: 0;
+  padding-right: 10px;
+  background: #f3f4f5;
+}
+
+/* Body: the only scrolling area. Its classic scrollbar already takes
+   10px of the content width — exactly the header's paddingRight — so
+   the columns align. */
+.breeze-filelist-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Loading placeholder inside the file list */
+.breeze-loading {
+  padding: 0.5rem 0.75rem;
+  color: var(--breeze-text-dim, #6e7479);
+  font-size: 13px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Row tooltip: native `title` has an unavoidable ~1s browser delay, so
+   the full file name is shown via a custom floating box that appears
+   the moment the pointer enters the row.                              */
+/* ------------------------------------------------------------------ */
+
+.breeze-tooltip {
+  position: fixed;
+  max-width: 480px;
+  background: var(--breeze-bg-alt, #fcfcfc);
+  border: 1px solid var(--breeze-border, #bdc3c7);
+  border-radius: 3px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  padding: 0.25rem 0.5rem;
+  font-size: 12px;
+  color: var(--breeze-text, #232629);
+  pointer-events: none;
+  z-index: 1000;
+  overflow-wrap: anywhere;
+}

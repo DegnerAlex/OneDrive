@@ -1,0 +1,270 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Global theme: KDE Plasma (Breeze) overrides for Bulma.
+ * Loaded after bulma.min.css — plain styles on top of the compiled
+ * styles. Component-specific rules live next to their components.
+ */
+
+@use "variables";
+
+html,
+body,
+#root {
+  height: 100vh;
+  overflow: hidden;
+}
+
+html,
+body {
+  background: var(--breeze-bg);
+  color: var(--breeze-text);
+  font-family: "Noto Sans", "Open Sans", "Segoe UI", "Helvetica Neue", sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ------------------------------------------------------------------ */
+/* Buttons — flat, 1px border, small radius, no shadows               */
+/* ------------------------------------------------------------------ */
+
+.button {
+  background: linear-gradient(to bottom, #fcfcfc, #f0f0f0);
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--breeze-text);
+  font-weight: 400;
+  height: 2.2em;
+  text-transform: none;
+}
+
+.button:hover {
+  background: var(--breeze-bg-hover);
+  border-color: #a8b0b8;
+  color: var(--breeze-text);
+}
+
+.button:active,
+.button.is-focused {
+  background: var(--breeze-bg-pressed);
+  box-shadow: none;
+}
+
+.button:focus:not(:active) {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
+}
+
+.button[disabled] {
+  opacity: 0.5;
+}
+
+.button.is-primary {
+  background: var(--breeze-accent);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-primary:hover {
+  background: var(--breeze-accent-hover);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-light {
+  background: var(--breeze-bg-alt);
+  color: var(--breeze-text);
+}
+
+.button.is-info,
+.button.is-link {
+  background: var(--breeze-accent);
+  border-color: #2f9fd9;
+  color: #fff;
+}
+
+.button.is-danger {
+  background: var(--breeze-danger);
+  border-color: #c0393f;
+  color: #fff;
+}
+
+.button.is-white {
+  background: transparent;
+  border-color: transparent;
+}
+
+.button.is-white:hover {
+  background: var(--breeze-bg-hover);
+  border-color: transparent;
+}
+
+/* Loading spinner inherits the button colors */
+.button.is-loading::after {
+  border-color: transparent transparent currentColor currentColor;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inputs                                                              */
+/* ------------------------------------------------------------------ */
+
+.input,
+.textarea,
+.select select {
+  background: var(--breeze-bg-alt);
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--breeze-text);
+  height: 2.2em;
+}
+
+.input:hover,
+.select select:hover {
+  border-color: #a8b0b8;
+}
+
+.input:focus,
+.input:focus:hover,
+.select select:focus {
+  border-color: var(--breeze-accent);
+  box-shadow: none;
+}
+
+.input::placeholder {
+  color: var(--breeze-text-dim);
+}
+
+/* ------------------------------------------------------------------ */
+/* Table — Dolphin-like view: plain header, subtle row separators      */
+/* ------------------------------------------------------------------ */
+
+.table {
+  color: var(--breeze-text);
+  width: 100%;
+}
+
+.table thead th {
+  background: #f3f4f5;
+  border-bottom: 1px solid var(--breeze-border);
+  color: var(--breeze-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  vertical-align: middle;
+}
+
+.table td {
+  border-bottom: 1px solid #e8eaec;
+}
+
+.table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.table tbody tr:hover {
+  background: var(--breeze-row-hover) !important;
+}
+
+.table tbody tr:nth-child(even) {
+  background: var(--breeze-row-alt);
+}
+
+.table tbody tr.is-selected {
+  background: var(--breeze-accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Notifications / Tags — framed, muted Breeze palette                 */
+/* ------------------------------------------------------------------ */
+
+.notification {
+  border: 1px solid var(--breeze-border);
+  border-radius: 3px;
+  color: var(--breeze-text);
+}
+
+.notification.is-info {
+  background: var(--breeze-accent-soft);
+  border-color: var(--breeze-accent);
+}
+
+.notification.is-warning {
+  background: #fbe7cc;
+  border-color: var(--breeze-warning);
+}
+
+.notification.is-danger {
+  background: #f7dcdf;
+  border-color: var(--breeze-danger);
+}
+
+.notification.is-light {
+  background: var(--breeze-bg-alt);
+}
+
+.tag {
+  border-radius: 3px;
+}
+
+.tag.is-info {
+  background: var(--breeze-accent-soft);
+  color: var(--breeze-accent-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* Headings                                                            */
+/* ------------------------------------------------------------------ */
+
+.title,
+.subtitle {
+  color: var(--breeze-text);
+  font-weight: 600;
+}
+
+/* When the window gets narrow, drop the Modified column instead of
+   wrapping the table rows. */
+@media (max-width: 820px) {
+  .hide-narrow {
+    display: none !important;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Breeze scrollbars: thin, light thumb                                */
+/* ------------------------------------------------------------------ */
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c0c5ca;
+  border: 2px solid transparent;
+  border-radius: 5px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #9aa1a7;
+  background-clip: content-box;
+}

@@ -1,0 +1,156 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the FileTable component: the file listing table (fixed
+ * column layout shared by the header and body tables), per-row sync
+ * switches, name cells and the download action.
+ */
+
+/* Fixed column layout: the header and body tables are separate <table>
+   elements sharing these widths so the columns stay aligned. */
+.breeze-filetable .breeze-col-check {
+  width: 48px;
+}
+
+.breeze-filetable .breeze-col-local {
+  width: 48px;
+}
+
+.breeze-filetable .breeze-col-size {
+  width: 110px;
+}
+
+.breeze-filetable .breeze-col-modified {
+  width: 170px;
+}
+
+/* Sortable column headers */
+.breeze-filetable thead th {
+  cursor: pointer;
+  user-select: none;
+}
+
+/* Rows are clickable (open folder / open file) */
+.breeze-filetable tbody tr {
+  cursor: pointer;
+}
+
+/* Rows excluded from sync are dimmed */
+.breeze-filetable tbody tr.is-unchecked {
+  opacity: 0.45;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sync switches (a restyled checkbox — semantics and keyboard behavior
+   are unchanged): ON = included in sync (Breeze accent), OFF = excluded. */
+/* ------------------------------------------------------------------ */
+
+.breeze-switch {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  position: relative;
+}
+
+/* The real input stays focusable and covers the whole switch: native
+   label toggling + keyboard support, invisible. */
+.breeze-switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.breeze-switch-track {
+  width: 34px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--breeze-bg-pressed);
+  border: 1px solid var(--breeze-border);
+  position: relative;
+  display: inline-block;
+  transition: background 120ms ease;
+  flex-shrink: 0;
+}
+
+.breeze-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fcfcfc;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms ease;
+}
+
+.breeze-switch input:checked + .breeze-switch-track {
+  background: var(--breeze-accent);
+  border-color: var(--breeze-accent);
+}
+
+.breeze-switch input:checked + .breeze-switch-track::after {
+  transform: translateX(16px);
+}
+
+.breeze-switch input:focus-visible + .breeze-switch-track {
+  box-shadow: 0 0 0 1px var(--breeze-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .breeze-switch-track,
+  .breeze-switch-track::after {
+    transition: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Name cell: icon + truncated name + shared tag + download action     */
+/* ------------------------------------------------------------------ */
+
+.breeze-name-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.breeze-name-cell .icon {
+  margin-right: 0.5rem;
+}
+
+.breeze-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.breeze-name-cell .tag {
+  margin-left: 0.5rem;
+  flex-shrink: 0;
+}
+
+.breeze-name-download {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  flex-shrink: 0;
+}

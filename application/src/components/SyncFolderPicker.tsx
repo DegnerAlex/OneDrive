@@ -32,6 +32,7 @@ import { Component } from "preact";
 import { FaDownload, FaFolder, FaShareAlt, FaTimes } from "react-icons/fa";
 import { Button, Icon } from "react-bulma-components";
 import type { SourceView, SyncDirs } from "./graph";
+import "./SyncFolderPicker.scss";
 
 function baseName(path: string): string {
   const parts = path.split("/").filter(Boolean);
@@ -71,19 +72,10 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
   private label() {
     return (
       <span
-        style={{
-          fontSize: "1.25em",
-          color: "var(--breeze-text, #232629)",
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          maxWidth: 300,
-          display: "flex",
-          alignItems: "center",
-        }}
+        className="sync-picker-label"
         title={this.displayName()}
       >
-        <Icon style={{ marginRight: "0.35rem" }}>{this.viewIcon()}</Icon>
+        <Icon>{this.viewIcon()}</Icon>
         {this.displayName()}
       </span>
     );
@@ -92,29 +84,14 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
   private chooseButton(dir: string | undefined, name: string) {
     return (
       <Button
-        style={{
-          display: "flex",
-          justifyContent: "center",
-          height: "2.5em",
-          fontSize: "1em",
-          padding: "0 1rem",
-          maxWidth: 300,
-        }}
+        className="sync-picker-choose"
         onClick={this.props.onChoose}
         title={dir ?? "not set"}
       >
         <Icon>
           <FaDownload />
         </Icon>
-        <span
-          style={{
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
-        >
-          {name}
-        </span>
+        <span className="sync-picker-choose-text">{name}</span>
       </Button>
     );
   }
@@ -131,37 +108,11 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
     // warning notification.
     if (!dir) {
       return (
-        <div
-          className="notification is-warning"
-          style={{
-            padding: "0.5rem 0.75rem",
-            marginBottom: 0,
-            borderRadius: 3,
-            marginLeft: "auto",
-            marginRight: "auto",
-            // Stay inside the sync-folder column: shrink instead of
-            // overlapping the avatar block.
-            maxWidth: 300,
-            minWidth: 0,
-            boxSizing: "border-box",
-          }}
-        >
-          <div
-            style={{
-              display: "inline-flex",
-              flexDirection: "column",
-              alignItems: "center",
-              gap: "0.25rem",
-            }}
-          >
+        <div className="notification is-warning sync-picker-warning">
+          <div className="sync-picker-inner">
             {this.label()}
             {this.chooseButton(dir, name)}
-            <div
-              style={{
-                fontSize: 12,
-                textAlign: "center",
-              }}
-            >
+            <div className="sync-picker-hint">
               No sync folder selected — choose one to enable synchronization.
             </div>
           </div>
@@ -170,27 +121,9 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
     }
 
     return (
-      <div
-        style={{
-          display: "inline-flex",
-          flexDirection: "column",
-          alignItems: "flex-start",
-          gap: "0.25rem",
-          marginLeft: "auto",
-          marginRight: "auto",
-          minWidth: 0,
-        }}
-      >
+      <div className="sync-picker">
         {this.label()}
-        <div
-          className="sync-folder-pair"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 0,
-            maxWidth: 300,
-          }}
-        >
+        <div className="sync-folder-pair">
           {this.chooseButton(dir, name)}
           <Button
             className="sync-folder-clear"
@@ -198,40 +131,13 @@ export class SyncFolderPicker extends Component<SyncFolderPickerProps> {
             title="Clear sync folder & stop sync"
             aria-label="Clear sync folder & stop sync"
             onClick={this.props.onClear}
-            style={{
-              background: "var(--breeze-border, #bdc3c7)",
-              color: "var(--breeze-danger, #da4453)",
-              flexShrink: 0,
-              height: "2.5em",
-              fontSize: "1em",
-              padding: "0 0.5rem",
-              borderTopLeftRadius: 0,
-              borderBottomLeftRadius: 0,
-            }}
           >
-            <Icon
-              style={{
-                width: "1.33rem",
-                height: "1.33rem",
-                fontSize: "1.33rem",
-                marginLeft: "0.125rem",
-                marginRight: "0.125rem",
-              }}
-            >
+            <Icon>
               <FaTimes />
             </Icon>
           </Button>
         </div>
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--breeze-text-dim, #6e7479)",
-            maxWidth: 300,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-          }}
-          title={fullPath}
-        >
+        <div className="sync-picker-path" title={fullPath}>
           {(() => {
             // Absolute path, middle-truncated for display only.
             return fullPath.length > 50

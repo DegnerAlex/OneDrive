@@ -58,6 +58,7 @@ import {
   type SortDir,
   type SortKey,
 } from "./FileTable";
+import "./Browser.scss";
 
 // Open the app with ?debug=1 to see per-source item counts.
 const DEBUG_MODE = window.location.search.includes("debug");
@@ -698,7 +699,7 @@ export default class OneDriveBrowser extends Component<
       void debug(`[onedrive] sidebar: REPAINT with active view "${this.state.view}"`);
     }
     return (
-      <div className="breeze-sidebar" style={{ width: "43px", flexShrink: 0 }}>
+      <div className="breeze-sidebar">
         {VIEWS.map(({ key, label, icon }) => (
           <Button
             key={key}
@@ -711,8 +712,6 @@ export default class OneDriveBrowser extends Component<
                  content then always sits at the BOTTOM of the button —
                  the text ends just above the icon with a fixed gap. */
               height: Math.round(label.length * 9.3) + 64,
-              marginBottom: "0.5rem",
-              padding: "12px 0 14px",
             }}
             title={label}
             aria-label={label}
@@ -729,15 +728,7 @@ export default class OneDriveBrowser extends Component<
 
   renderHeaderRow() {
     return (
-      <div
-        className="breeze-toolbar"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "0.25rem",
-          marginBottom: "0.5rem",
-        }}
-      >
+      <div className="breeze-toolbar">
         <Button
           type="button"
           className="breeze-refresh"
@@ -768,7 +759,7 @@ export default class OneDriveBrowser extends Component<
             >
               <a href="#" onClick={() => this.navigateTo(depth)}>
                 {crumb.kind === "root" ? (
-                  <Icon style={{ marginRight: "0.35rem" }}>
+                  <Icon>
                     <FaCloud />
                   </Icon>
                 ) : null}
@@ -829,15 +820,7 @@ export default class OneDriveBrowser extends Component<
     }
     if (loading) {
       return (
-        <div
-          style={{
-            padding: "0.5rem 0.75rem",
-            color: "var(--breeze-text-dim, #6e7479)",
-            fontSize: 13,
-          }}
-        >
-          Loading…
-        </div>
+        <div className="breeze-loading">Loading…</div>
       );
     }
     return (
@@ -920,59 +903,21 @@ export default class OneDriveBrowser extends Component<
     // on top; the sidebar starts BELOW it, next to the file list. Only
     // the file list area scrolls.
     return (
-      <div
-        style={{
-          padding: "0.5rem 0.5rem",
-          display: "flex",
-          flexDirection: "column",
-          flex: 1,
-          minHeight: 0,
-        }}
-      >
-        <div
-          style={{
-            // Align the breadcrumbs panel with the LEFT edge of the file
-            // list block: places sidebar (43px) + the row's gap (0.75rem).
-            marginLeft: "calc(43px + 0.75rem)",
-            flexShrink: 0,
-            flexGrow: 0,
-          }}
-        >
+      <div className="browser-root">
+        <div className="browser-toolbar-wrap">
           {this.renderHeaderRow()}
         </div>
-        <div
-          style={{
-            display: "flex",
-            gap: "0.75rem",
-            alignItems: "stretch",
-            flex: 1,
-            minHeight: 0,
-          }}
-        >
+        <div className="browser-main">
           {this.renderSidebar()}
-          <div
-            style={{
-              flex: 1,
-              minWidth: 0,
-              display: "flex",
-              flexDirection: "column",
-              minHeight: 0,
-            }}
-          >
+          <div className="browser-content">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void this.handleSearchSubmit();
               }}
-              style={{
-                display: "flex",
-                gap: "8px",
-                alignItems: "center",
-                marginBottom: "0.5rem",
-                flexShrink: 0,
-              }}
+              className="browser-search"
             >
-              <div style={{ flex: 1 }}>
+              <div className="browser-search-field">
                 <Form.Input
                   type="text"
                   placeholder={
@@ -1001,46 +946,18 @@ export default class OneDriveBrowser extends Component<
             {/* The only scrollable area of the app. The inner panel has a
                 constant full height so the field never collapses with the
                 content. */}
-            <div
-              className="breeze-filelist"
-              style={{
-                flex: 1,
-                minHeight: 0,
-                display: "flex",
-                flexDirection: "column",
-                /* The border lives on the fixed FRAME, not on the
-                   scrolling content: it never scrolls away. */
-                background: "var(--breeze-bg-alt, #fcfcfc)",
-                border: "1px solid var(--breeze-border, #bdc3c7)",
-                borderRadius: 3,
-                boxSizing: "border-box",
-                overflow: "hidden",
-              }}
-            >
+            <div className="breeze-filelist">
               {/* Header: a separate table OUTSIDE the scroll container —
                   the scrollbar physically cannot reach it. The wrapper's
                   background matches the header cells so the 10px
                   scrollbar-gutter strip does not show a white gap. */}
-              <div
-                style={{
-                  flexShrink: 0,
-                  paddingRight: 10,
-                  background: "#f3f4f5",
-                }}
-              >
+              <div className="breeze-filelist-header">
                 {this.renderItemsHeader()}
               </div>
               {/* Body: the only scrolling area. Its classic scrollbar
                   already takes 10px of the content width — exactly the
                   header's paddingRight — so the columns align. */}
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: "auto",
-                  overflowX: "hidden",
-                }}
-              >
+              <div className="breeze-filelist-body">
                 {this.renderItemsBody()}
               </div>
             </div>
@@ -1048,21 +965,10 @@ export default class OneDriveBrowser extends Component<
         </div>
         {this.state.tooltip && (
           <div
+            className="breeze-tooltip"
             style={{
-              position: "fixed",
               left: this.state.tooltip.x,
               top: this.state.tooltip.y,
-              maxWidth: 480,
-              background: "var(--breeze-bg-alt, #fcfcfc)",
-              border: "1px solid var(--breeze-border, #bdc3c7)",
-              borderRadius: 3,
-              boxShadow: "0 1px 4px rgba(0, 0, 0, 0.25)",
-              padding: "0.25rem 0.5rem",
-              fontSize: 12,
-              color: "var(--breeze-text, #232629)",
-              pointerEvents: "none",
-              zIndex: 1000,
-              overflowWrap: "anywhere",
             }}
           >
             {this.state.tooltip.text}

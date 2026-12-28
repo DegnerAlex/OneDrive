@@ -31,6 +31,7 @@
 import { FaCheckCircle, FaDownload, FaSearch, FaUpload } from "react-icons/fa";
 import { Icon } from "react-bulma-components";
 import type { JSX } from "preact";
+import "./StatusBar.scss";
 
 /** What the engine reports as the file currently being transferred or
  * scanned. */

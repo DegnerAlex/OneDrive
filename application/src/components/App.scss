@@ -1,0 +1,115 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the top-level App component: the fixed-height signed-in
+ * frame, the centered sign-in screen and the sync notice stack.
+ */
+
+/* Signed in: left-aligned, fixed-height app layout — only the file
+   list scrolls. */
+.app-frame {
+  padding: 0.5rem;
+  height: 100vh;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+/* Signed-in sync error strip */
+.app-sync-error {
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+/* Signed out: the sign-in screen, centered in the window on BOTH axes
+   (a plain flex wrapper — no Bulma Section padding/interference). */
+.app-signedout {
+  height: 100vh;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--breeze-bg);
+}
+
+.app-signedout-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+}
+
+.app-signin-field {
+  display: flex;
+  justify-content: center;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sync notices: dismissable warning stack above the status bar        */
+/* ------------------------------------------------------------------ */
+
+.breeze-notices {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.breeze-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.85em;
+}
+
+.breeze-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.breeze-notice-close {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: var(--breeze-text-dim);
+  font-size: 1.1em;
+  line-height: 1;
+  padding: 0 0.25rem;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.breeze-notice-close:hover {
+  color: var(--breeze-text);
+  background: var(--breeze-bg-hover);
+}

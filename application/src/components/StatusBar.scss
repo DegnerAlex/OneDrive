@@ -1,0 +1,110 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the StatusBar component: the bottom status bar (current
+ * sync activity) and its full-width progress overlay.
+ */
+
+/* Bottom status bar: current sync activity. */
+.breeze-statusbar {
+  position: relative; /* anchors the full-width progress overlay */
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.75rem;
+  margin: 0.5rem -0.5rem -0.5rem -0.5rem;
+  min-height: 2.4rem;
+  background: var(--breeze-bg-alt);
+  border-top: 1px solid var(--breeze-border);
+  color: var(--breeze-text);
+  font-size: 1em;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.breeze-statusbar .icon {
+  color: var(--breeze-text-dim);
+  margin-bottom: 0;
+}
+
+.breeze-statusbar .breeze-statusbar-active {
+  color: var(--breeze-accent);
+}
+
+/* Progress overlay: a full-width 4px track pinned to the bar's bottom
+   edge, with the percent number centered inside the bar (on top of the
+   status text). */
+.breeze-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 8px;
+  background: var(--breeze-border);
+  border-radius: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.breeze-progress-fill {
+  height: 100%;
+  width: 0;
+  background: var(--breeze-accent);
+  border-radius: 2px;
+  transition: width 200ms ease;
+}
+
+.breeze-progress-fill-indeterminate {
+  width: 30% !important;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .breeze-progress-fill-indeterminate {
+    animation: breeze-progress-slide 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes breeze-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(433%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .breeze-progress-fill-indeterminate {
+    width: 50% !important;
+  }
+}
+
+.breeze-progress-label {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--breeze-accent-text);
+  background: var(--breeze-bg-alt);
+  padding: 0 0.35rem;
+  border-radius: 3px;
+  pointer-events: none;
+}

@@ -1,0 +1,139 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the SyncFolderPicker component: label + [choose folder |
+ * clear] button pair + absolute path hint for the active sidebar view.
+ * Both buttons form one joined Breeze control; without a selected
+ * folder the whole block is wrapped in a warning notification.
+ */
+
+.sync-picker {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  margin-left: auto;
+  margin-right: auto;
+  min-width: 0;
+}
+
+/* View label above the button pair */
+.sync-picker-label {
+  font-size: 1.25em;
+  color: var(--breeze-text, #232629);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 300px;
+  display: flex;
+  align-items: center;
+}
+
+.sync-picker-label .icon {
+  margin-right: 0.35rem;
+}
+
+/* No folder selected: label + choose button + hint inside a warning */
+.sync-picker-warning {
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0;
+  border-radius: 3px;
+  margin-left: auto;
+  margin-right: auto;
+  /* Stay inside the sync-folder column: shrink instead of overlapping
+     the avatar block. */
+  max-width: 300px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.sync-picker-inner {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.sync-picker-hint {
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Joined [choose | clear] button pair */
+.sync-folder-pair {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  max-width: 300px;
+}
+
+/* Joined sync-folder pair: hovering either button highlights both */
+.sync-folder-pair:hover .button {
+  background: var(--breeze-bg-hover, #e3e5e7);
+  border-color: #a8b0b8;
+}
+
+/* Focus ring of the choose button is shared with the clear button */
+.sync-folder-pair:focus-within .button,
+.sync-folder-pair .button:focus {
+  border-color: var(--breeze-accent, #3daee9);
+  box-shadow: 0 0 0 0.125em rgba(61, 174, 233, 0.25);
+}
+
+.sync-picker-choose {
+  display: flex;
+  justify-content: center;
+  height: 2.5em;
+  font-size: 1em;
+  padding: 0 1rem;
+  max-width: 300px;
+}
+
+.sync-picker-choose-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-folder-clear {
+  border: 1px solid transparent;
+  background: var(--breeze-border, #bdc3c7);
+  color: var(--breeze-danger, #da4453);
+  flex-shrink: 0;
+  height: 2.5em;
+  font-size: 1em;
+  padding: 0 0.5rem;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.sync-folder-clear .icon {
+  width: 1.33rem;
+  height: 1.33rem;
+  font-size: 1.33rem;
+  margin-left: 0.125rem;
+  margin-right: 0.125rem;
+}
+
+/* Absolute path hint below the button pair */
+.sync-picker-path {
+  font-size: 11px;
+  color: var(--breeze-text-dim, #6e7479);
+  max-width: 300px;
+  white-space: nowrap;
+  overflow: hidden;
+}

@@ -1,0 +1,39 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * KDE Plasma (Breeze) palette. The colors are exposed as CSS custom
+ * properties so both the global theme and the per-component stylesheets
+ * (and the occasional dynamic inline value) can reference them.
+ */
+
+:root {
+  --breeze-bg: #eff0f1;          /* window background */
+  --breeze-bg-alt: #fcfcfc;      /* view / input background */
+  --breeze-bg-hover: #e3e5e7;
+  --breeze-bg-pressed: #d8dcdf;
+  --breeze-text: #232629;
+  --breeze-text-dim: #6e7479;
+  --breeze-accent: #3daee9;      /* Breeze blue */
+  --breeze-accent-hover: #4cb4f0;
+  --breeze-accent-text: #1a5c85;
+  --breeze-accent-soft: #c8e5f5;
+  --breeze-border: #bdc3c7;
+  --breeze-row-alt: #f7f8f9;
+  --breeze-row-hover: #e9f5fd;
+  --breeze-danger: #da4453;
+  --breeze-warning: #f67400;
+}

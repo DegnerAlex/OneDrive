@@ -31,7 +31,7 @@
 import { render } from "preact";
 import { debug } from "@tauri-apps/plugin-log";
 import "bulma/css/bulma.min.css";
-import "./theme.css";
+import "./styles/theme.scss";
 import App from "./App";
 
 // Frontend logs flow into the Rust log plugin via explicit

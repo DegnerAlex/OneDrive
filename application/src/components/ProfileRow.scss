@@ -1,0 +1,76 @@
+/*
+ * Copyright 2026 Alex Degner <alex@ergofox.me>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Styles for the ProfileRow component: avatar, display name and the
+ * action button column — indented by the sidebar width so it lines up
+ * with the file list column.
+ */
+
+/* Indent the profile row by the sidebar width so it lines up with the
+   file list column instead of hovering over the sidebar. */
+.profile-row {
+  padding-left: calc(43px + 0.75rem);
+}
+
+.profile-row-inner {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 1.25rem;
+  width: 100%;
+}
+
+.profile-row-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.profile-row-name {
+  font-weight: 600;
+  font-size: 1.5em;
+  color: var(--breeze-text, #232629);
+  max-width: 420px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ------------------------------------------------------------------ */
+/* User avatar — round, 1px Breeze border                              */
+/* ------------------------------------------------------------------ */
+
+.breeze-avatar {
+  width: 136px;
+  height: 136px;
+  border-radius: 50%;
+  border: 1px solid var(--breeze-border);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.breeze-avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--breeze-accent);
+  color: #fff;
+  font-weight: 600;
+  font-size: 56px;
+}

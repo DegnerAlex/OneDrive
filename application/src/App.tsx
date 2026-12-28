@@ -45,6 +45,7 @@ import {
   type SyncProgress,
 } from "./components/StatusBar";
 import { open as openFileDialog, confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
+import "./components/App.scss";
 
 // Tauri store key: whether the background file sync should be running.
 const SYNC_RUNNING_SETTING_KEY = "syncRunning";
@@ -570,7 +571,7 @@ export default class App extends Component<AppProps, AppState> {
 
     return (
       <>
-        <Form.Field style={{ display: "flex", justifyContent: "center" }}>
+        <Form.Field className="app-signin-field">
           <Button
             color="primary"
             size="large"
@@ -594,34 +595,17 @@ export default class App extends Component<AppProps, AppState> {
   }
 
   render() {
-    const frameStyle = {
-      padding: "0.5rem 0.5rem",
-      height: "100vh",
-      boxSizing: "border-box" as const,
-      display: "flex",
-      flexDirection: "column",
-      overflow: "hidden",
-    };
-
     // Signed in: left-aligned, fixed-height app layout — only the file
     // list scrolls.
     if (this.state.user) {
       return (
-        <Section style={frameStyle}>
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              flex: 1,
-              minHeight: 0,
-              width: "100%",
-            }}
-          >
+        <Section className="app-frame">
+          <div className="app-inner">
             {this.renderMicrosoftAuth()}
             {this.state.syncError && (
               <Notification
                 color="danger"
-                style={{ flexShrink: 0, marginBottom: 0 }}
+                className="app-sync-error"
               >
                 Sync error: {this.state.syncError}
               </Notification>
@@ -662,25 +646,8 @@ export default class App extends Component<AppProps, AppState> {
     // Signed out: the sign-in screen, centered in the window on BOTH
     // axes (a plain flex wrapper — no Bulma Section padding/interference).
     return (
-      <div
-        style={{
-          height: "100vh",
-          boxSizing: "border-box",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "var(--breeze-bg)",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: "1rem",
-          }}
-        >
+      <div className="app-signedout">
+        <div className="app-signedout-inner">
           {this.renderMicrosoftAuth()}
           {this.state.authError && (
             <Notification color="danger">{this.state.authError}</Notification>

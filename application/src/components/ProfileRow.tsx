@@ -34,6 +34,7 @@ import { FaGlobe, FaMicrosoft, FaPause, FaPlay, FaSyncAlt } from "react-icons/fa
 import { Button, Form, Icon } from "react-bulma-components";
 import { SyncFolderPicker } from "./SyncFolderPicker";
 import type { SourceView, SyncDirs } from "./graph";
+import "./ProfileRow.scss";
 
 interface ProfileRowProps {
   user: AuthUser;
@@ -93,39 +94,13 @@ export class ProfileRow extends Component<ProfileRowProps> {
 
   render() {
     return (
-      /* Indent the profile row by the sidebar width so it lines up with
-         the file list column instead of hovering over the sidebar. */
-      <Form.Field style={{ paddingLeft: "calc(43px + 0.75rem)" }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "flex-start",
-            gap: "1.25rem",
-            width: "100%",
-          }}
-        >
+      <Form.Field className="profile-row">
+        <div className="profile-row-inner">
           {this.renderAvatar()}
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: "0.5rem",
-              minWidth: 0,
-            }}
-          >
+          <div className="profile-row-info">
             <div
+              className="profile-row-name"
               title={this.props.userName ?? this.props.user.username}
-              style={{
-                fontWeight: 600,
-                fontSize: "1.5em",
-                color: "var(--breeze-text, #232629)",
-                maxWidth: "420px",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
             >
               {this.props.userName ?? this.props.user.username}
             </div>
