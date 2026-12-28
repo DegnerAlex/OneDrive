@@ -22,16 +22,16 @@ IN_CONTAINER := docker compose run --rm application
 # Dev environment
 # ---------------------------------------------------------------------------
 
-.PHONY: build-image
-build-image: ## Build the dev container images
+.PHONY: dev-build
+dev-build: ## Build the dev container images
 	docker compose build
 
-.PHONY: dev
-dev: ## Start the dev environment (Vite + tauri dev, attaches)
+.PHONY: dev-up
+dev-up: ## Start the dev environment (Vite + tauri dev, attaches)
 	docker compose up
 
-.PHONY: dev-detach
-dev-detach: ## Start the dev environment in the background
+.PHONY: dev-up-detach
+dev-up-detach: ## Start the dev environment in the background
 	docker compose up -d
 
 .PHONY: dev-stop
@@ -50,41 +50,41 @@ define run-bundle
 	$(IN_CONTAINER) cargo tauri build --ci --bundles $(1)
 endef
 
-.PHONY: appimage
-appimage: ## Build the AppImage bundle
+.PHONY: bundle-appimage
+bundle-appimage: ## Build the AppImage bundle
 	$(call run-bundle,appimage)
 
-.PHONY: deb
-deb: ## Build the .deb bundle
+.PHONY: bundle-deb
+bundle-deb: ## Build the .deb bundle
 	$(call run-bundle,deb)
 
-.PHONY: rpm
-rpm: ## Build the .rpm bundle
+.PHONY: bundle-rpm
+bundle-rpm: ## Build the .rpm bundle
 	$(call run-bundle,rpm)
 
-.PHONY: pacman
-pacman: ## Build the Arch pacman bundle
+.PHONY: bundle-pacman
+bundle-pacman: ## Build the Arch pacman bundle
 	$(call run-bundle,pacman)
 
 .PHONY: bundle-all
 bundle-all: ## Build every Linux bundle in one pass
-	$(call run-bundle,all)
+	$(call run-bundle,appimage deb rpm pacman)
 
 # ---------------------------------------------------------------------------
 # GitHub releases
 # ---------------------------------------------------------------------------
 
-.PHONY: collect
-collect: ## Collect all bundle artifacts into dist/
+.PHONY: release-collect
+release-collect: ## Collect all bundle artifacts into dist/
 	rm -rf dist && mkdir -p dist
-	@find $(BUNDLE_DIR)/appimage -name '*.AppImage'   -exec cp {} dist/ \; 2>/dev/null || true
+	@find $(BUNDLE_DIR)/appimage -name '*.AppImage' ! -name 'linuxdeploy*' -exec cp {} dist/ \; 2>/dev/null || true
 	@find $(BUNDLE_DIR)/deb      -name '*.deb'        -exec cp {} dist/ \; 2>/dev/null || true
 	@find $(BUNDLE_DIR)/rpm      -name '*.rpm'        -exec cp {} dist/ \; 2>/dev/null || true
-	@find $(BUNDLE_DIR)/pacman   -name '*.pkg.tar.zst' -exec cp {} dist/ \; 2>/dev/null || true
+	@find $(BUNDLE_DIR)/pacman \( -name '*.pkg.tar.zst' -o -name '*.tar.gz' \) -exec cp {} dist/ \; 2>/dev/null || true
 	@ls -lh dist/
 
-.PHONY: release
-release: ## Create a GitHub release from collected artifacts (tag = app version)
+.PHONY: release-create
+release-create: ## Create a GitHub release from collected artifacts (tag = app version)
 	gh release create v$(VERSION) dist/* \
 		--repo $(GITHUB_OWNER)/$(GITHUB_REPO) \
 		--title "OneDrive v$(VERSION)" \
@@ -105,7 +105,7 @@ release-upload: ## Upload (re-)collected artifacts to an EXISTING release
 
 # Full pipeline: build every bundle, collect, publish.
 .PHONY: ship
-ship: bundle-all collect release ## bundle-all → collect → release
+ship: bundle-all release-collect release-create ## bundle-all → release-collect → release-create
 
 # ---------------------------------------------------------------------------
 # Cleanup
@@ -121,6 +121,17 @@ clean: ## Remove bundle artifacts and the cargo target dir
 distclean: ## `clean` + node_modules + cargo registry cache dir references
 	$(MAKE) clean
 	rm -rf application/node_modules application/dist
+
+.PHONY: clear
+clear: ## Full wipe: compose containers/images/volumes + ALL generated files
+	# Stop and remove every project container (incl. orphans like the
+	# `docker compose run` sessions), its images and the named volumes
+	# (cargo-registry). Run first: the ./application bind mount is still
+	# referenced by running containers.
+	docker compose down --remove-orphans --rmi all --volumes
+	# Everything the builds ever generated: bundles, dist/, cargo
+	# target, schemas, node_modules, frontend dist.
+	$(MAKE) distclean
 
 # ---------------------------------------------------------------------------
 .PHONY: help
