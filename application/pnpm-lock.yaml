@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      '@azure/msal-browser':
-        specifier: ^5.32.0
-        version: 5.32.0
       '@preact/compat':
         specifier: ^18.3.2
         version: 18.3.2(preact@10.29.8)
@@ -23,9 +20,6 @@ importers:
       '@tauri-apps/plugin-log':
         specifier: ^2.10.2
         version: 2.10.2
-      '@tauri-apps/plugin-opener':
-        specifier: ^2
-        version: 2.7.3
       '@tauri-apps/plugin-store':
         specifier: ^2.5.1
         version: 2.5.1
@@ -35,9 +29,6 @@ importers:
       preact:
         specifier: ^10.25.1
         version: 10.29.8
-      prop-types:
-        specifier: ^15.8.1
-        version: 15.8.1
       react-bulma-components:
         specifier: ^4.1.0
         version: 4.1.0(bulma@1.0.4)(prop-types@15.8.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -59,14 +50,6 @@ importers:
         version: 8.4.6
 
 packages:
-
-  '@azure/msal-browser@5.32.0':
-    resolution: {integrity: sha512-y1d1a7pmVUU9Wm3QrZA5Ci0eO2wcdFsp3kpOb7qOTBeM2VdMJqWXdFKAvZep+CqyNecuZn854aKLIS9W8efkhw==}
-    engines: {node: '>=0.8.0'}
-
-  '@azure/msal-common@16.18.1':
-    resolution: {integrity: sha512-TIVEKteNU/wwaGYhdxr399oRfE/J9XR4tJVW5SSrh5q97sSrjT/FMuJtZx1YrXaRO1zd1vEFreZWEStiL29Hcg==}
-    engines: {node: '>=0.8.0'}
 
   '@babel/code-frame@7.29.20':
     resolution: {integrity: sha512-ftjFDL2cqMzvvK/x59SijatQjZM4E3T3bPdE7SyLerjEKvoVwQ6KZHGNqadPM75GWCIWNf6oH5HhF+0zP1bVIA==}
@@ -411,9 +394,6 @@ packages:
 
   '@tauri-apps/plugin-log@2.10.2':
     resolution: {integrity: sha512-Vx6uLv9GIqzrnze3poz1LThP1dFi7PHkOVesVewlT8zhYiVFhF7lQIIGXgjh5qtUUUNTzC9/Cv1DiRcSyxI/Mw==}
-
-  '@tauri-apps/plugin-opener@2.7.3':
-    resolution: {integrity: sha512-Nm+v7vLBCDzYZxrmCJhpMgtPsPsKt5myMs7SMU/aBjPOmAFI1RrHfhMz7t5KlxjMOzRcelyNq1/j0pmC9SmBVA==}
 
   '@tauri-apps/plugin-store@2.5.1':
     resolution: {integrity: sha512-lm/84hFRWHKayZI08p4upYYvhujcULXZLIJuATz3Ky6ZUN0hlmgvOIUytl8iTJA/no0nfhnaxDDHrPk1C5psaQ==}
@@ -797,12 +777,6 @@ packages:
 
 snapshots:
 
-  '@azure/msal-browser@5.32.0':
-    dependencies:
-      '@azure/msal-common': 16.18.1
-
-  '@azure/msal-common@16.18.1': {}
-
   '@babel/code-frame@7.29.20':
     dependencies:
       '@babel/helper-validator-identifier': 7.29.20
@@ -1115,10 +1089,6 @@ snapshots:
       '@tauri-apps/api': 2.13.0
 
   '@tauri-apps/plugin-log@2.10.2':
-    dependencies:
-      '@tauri-apps/api': 2.13.0
-
-  '@tauri-apps/plugin-opener@2.7.3':
     dependencies:
       '@tauri-apps/api': 2.13.0
 
